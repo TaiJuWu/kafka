@@ -24,7 +24,7 @@ import kafka.server.handlers.DescribeTopicPartitionsRequestHandler
 import kafka.server.share.SharePartitionManager
 import kafka.utils.Logging
 import org.apache.kafka.clients.CommonClientConfigs
-import org.apache.kafka.clients.admin.EndpointType
+import org.apache.kafka.clients.admin.{DeleteRecordsAcks, EndpointType}
 import org.apache.kafka.common.acl.AclOperation
 import org.apache.kafka.common.acl.AclOperation._
 import org.apache.kafka.common.config.ConfigResource
@@ -1587,6 +1587,8 @@ class KafkaApis(val requestChannel: RequestChannel,
 
   def handleDeleteRecordsRequest(request: Request): Unit = {
     val deleteRecordsRequest = request.body(classOf[DeleteRecordsRequest])
+    val acks = try DeleteRecordsAcks.forId(deleteRecordsRequest.data.acks)
+      catch { case e: IllegalArgumentException => throw new InvalidRequestException(e.getMessage) }
 
     val unauthorizedTopicResponses = mutable.Map[TopicPartition, DeleteRecordsPartitionResult]()
     val nonExistingTopicResponses = mutable.Map[TopicPartition, DeleteRecordsPartitionResult]()
@@ -1646,7 +1648,8 @@ class KafkaApis(val requestChannel: RequestChannel,
       replicaManager.deleteRecords(
         deleteRecordsRequest.data.timeoutMs.toLong,
         authorizedForDeleteTopicOffsets,
-        sendResponseCallback)
+        sendResponseCallback,
+        acks = acks)
     }
   }
 
