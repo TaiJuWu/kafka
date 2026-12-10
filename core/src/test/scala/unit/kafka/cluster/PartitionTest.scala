@@ -19,7 +19,7 @@ package kafka.cluster
 import java.net.InetAddress
 import com.yammer.metrics.core.Metric
 import kafka.utils._
-import org.apache.kafka.common.errors.{ApiException, FencedLeaderEpochException, InconsistentTopicIdException, InvalidTxnStateException, NotLeaderOrFollowerException, OffsetNotAvailableException, OffsetOutOfRangeException, PolicyViolationException, UnknownLeaderEpochException}
+import org.apache.kafka.common.errors.{ApiException, FencedLeaderEpochException, InconsistentTopicIdException, InvalidTxnStateException, NotEnoughReplicasException, NotLeaderOrFollowerException, OffsetNotAvailableException, OffsetOutOfRangeException, PolicyViolationException, UnknownLeaderEpochException}
 import org.apache.kafka.common.message.{AlterPartitionResponseData, FetchResponseData}
 import org.apache.kafka.common.protocol.{ApiKeys, Errors}
 import org.apache.kafka.common.record.internal.FileRecords.TimestampAndOffset
@@ -44,6 +44,7 @@ import java.util.Optional
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, Semaphore}
 import kafka.server.share.DelayedShareFetch
 import org.apache.kafka.clients.ClientResponse
+import org.apache.kafka.clients.admin.DeleteRecordsAcks
 import org.apache.kafka.common.compress.Compression
 import org.apache.kafka.common.config.TopicConfig
 import org.apache.kafka.common.network.ListenerName
@@ -4070,5 +4071,78 @@ class PartitionTest extends AbstractPartitionTest {
 
     partition.setLog(mockLog, false)
     assertThrows(classOf[PolicyViolationException], () =>  partition.deleteRecordsOnLeader(1L))
+  }
+
+  private def setupLeaderForDeleteRecords(isr: Array[Int], replicas: Array[Int]): Unit = {
+    configRepository.setTopicConfig(topicPartition.topic, TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2")
+    val log = logManager.getOrCreateLog(topicPartition, Optional.empty)
+    seedLogData(log, numRecords = 10, leaderEpoch = 4)
+    addBrokerEpochToMockMetadataCache(metadataCache, replicas)
+    when(metadataCache.hasAliveBroker(anyInt())).thenReturn(true)
+    partition.createLogIfNotExists(isNew = false, isFutureReplica = false, offsetCheckpoints, None)
+    assertTrue(partition.makeLeader(new PartitionRegistration.Builder()
+      .setLeader(brokerId)
+      .setLeaderRecoveryState(LeaderRecoveryState.RECOVERED)
+      .setLeaderEpoch(5)
+      .setIsr(isr)
+      .setPartitionEpoch(1)
+      .setReplicas(replicas)
+      .setDirectories(DirectoryId.unassignedArray(replicas.length))
+      .build(), isNew = true, offsetCheckpoints, None))
+  }
+
+  @Test
+  def testDeleteRecordsLowWatermarkOfInSyncReplicas(): Unit = {
+    val inSyncFollower = brokerId + 1
+    val outOfSyncFollower = brokerId + 2
+    setupLeaderForDeleteRecords(Array(brokerId, inSyncFollower), Array(brokerId, inSyncFollower, outOfSyncFollower))
+    fetchFollower(partition, replicaId = inSyncFollower, fetchOffset = 10L)
+    fetchFollower(partition, replicaId = outOfSyncFollower, fetchOffset = 5L)
+    assertEquals(10L, partition.localLogOrException.highWatermark)
+    assertEquals(Set(brokerId, inSyncFollower), partition.partitionState.isr.asScala.map(_.toInt))
+
+    val result = partition.deleteRecordsOnLeader(5L, DeleteRecordsAcks.IN_SYNC_REPLICAS)
+    assertEquals(0L, result.lowWatermark)
+    assertEquals((false, Errors.NONE, 0L), partition.checkDeleteRecordsAcked(5L, DeleteRecordsAcks.IN_SYNC_REPLICAS))
+
+    fetchFollower(partition, replicaId = inSyncFollower, fetchOffset = 10L, logStartOffset = 5L)
+    assertEquals((true, Errors.NONE, 5L), partition.checkDeleteRecordsAcked(5L, DeleteRecordsAcks.IN_SYNC_REPLICAS))
+    // The replica outside the ISR still holds back the other mode, until its broker is no longer alive.
+    assertEquals((false, Errors.NONE, 0L), partition.checkDeleteRecordsAcked(5L, DeleteRecordsAcks.ALL_LIVE_REPLICAS))
+    when(metadataCache.hasAliveBroker(outOfSyncFollower)).thenReturn(false)
+    assertEquals((true, Errors.NONE, 5L), partition.checkDeleteRecordsAcked(5L, DeleteRecordsAcks.ALL_LIVE_REPLICAS))
+  }
+
+  @Test
+  def testDeleteRecordsWithInSyncReplicasRejectedBelowMinIsr(): Unit = {
+    val follower = brokerId + 1
+    setupLeaderForDeleteRecords(Array(brokerId), Array(brokerId, follower))
+
+    assertThrows(classOf[NotEnoughReplicasException],
+      () => partition.deleteRecordsOnLeader(0L, DeleteRecordsAcks.IN_SYNC_REPLICAS))
+    assertEquals(0L, partition.localLogOrException.logStartOffset)
+  }
+
+  @Test
+  def testDeleteRecordsWithInSyncReplicasFailsWhenIsrShrinksBelowMinIsr(): Unit = {
+    val follower = brokerId + 1
+    val replicas = Array(brokerId, follower)
+    setupLeaderForDeleteRecords(replicas, replicas)
+    fetchFollower(partition, replicaId = follower, fetchOffset = 10L)
+    partition.deleteRecordsOnLeader(5L, DeleteRecordsAcks.IN_SYNC_REPLICAS)
+    assertEquals((false, Errors.NONE, 0L), partition.checkDeleteRecordsAcked(5L, DeleteRecordsAcks.IN_SYNC_REPLICAS))
+
+    // The controller removes the follower from the ISR before it has advanced its log start offset.
+    partition.makeLeader(new PartitionRegistration.Builder()
+      .setLeader(brokerId)
+      .setLeaderRecoveryState(LeaderRecoveryState.RECOVERED)
+      .setLeaderEpoch(5)
+      .setIsr(Array(brokerId))
+      .setPartitionEpoch(2)
+      .setReplicas(replicas)
+      .setDirectories(DirectoryId.unassignedArray(replicas.length))
+      .build(), isNew = false, offsetCheckpoints, None)
+    assertEquals((true, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND, 5L),
+      partition.checkDeleteRecordsAcked(5L, DeleteRecordsAcks.IN_SYNC_REPLICAS))
   }
 }

@@ -20,7 +20,9 @@
   // Starting in version 1, on quota violation, brokers send out responses before throttling.
 
   // Version 2 is the first flexible version.
-  "validVersions": "0-2",
+  //
+  // Version 3 is the same as version 2 (KIP-1343).
+  "validVersions": "0-3",
   "flexibleVersions": "2+",
   "headerVersions": {
     "0-1": "0",
@@ -38,7 +40,7 @@
         { "name": "PartitionIndex", "type": "int32", "versions": "0+", "mapKey": true,
           "about": "The partition index." },
         { "name": "LowWatermark", "type": "int64", "versions": "0+",
-          "about": "The partition low water mark." },
+          "about": "The smallest log start offset among the replicas the request waited for, or among every replica on an alive broker when it only waited for the leader." },
         { "name": "ErrorCode", "type": "int16", "versions": "0+",
           "about": "The deletion error code, or 0 if the deletion succeeded." }
       ]}

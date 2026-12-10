@@ -21,7 +21,10 @@
   // Version 1 is the same as version 0.
 
   // Version 2 is the first flexible version.
-  "validVersions": "0-2",
+  //
+  // Version 3 adds Acks (KIP-1343).
+  "validVersions": "0-3",
+  "latestVersionUnstable": true,
   "flexibleVersions": "2+",
   "headerVersions": {
     "0-1": "1",
@@ -41,6 +44,8 @@
       ]}
     ]},
     { "name": "TimeoutMs", "type": "int32", "versions": "0+",
-      "about": "How long to wait for the deletion to complete, in milliseconds." }
+      "about": "How long to wait for the deletion to complete, in milliseconds." },
+    { "name": "Acks", "type": "int8", "versions": "3+", "default": "0",
+      "about": "The replicas to wait for before responding. 0: every replica on an alive broker; 1: the in-sync replicas, failing if there are fewer than min.insync.replicas; 2: only the leader." }
   ]
 }

@@ -23,6 +23,7 @@ import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CopyOnWriteAr
 import kafka.server._
 import kafka.server.share.DelayedShareFetch
 import kafka.utils._
+import org.apache.kafka.clients.admin.DeleteRecordsAcks
 import org.apache.kafka.common.{DirectoryId, IsolationLevel, TopicIdPartition, TopicPartition, Uuid}
 import org.apache.kafka.common.errors._
 import org.apache.kafka.common.message.AlterPartitionRequestData.BrokerState
@@ -680,8 +681,9 @@ class Partition(val topicPartition: TopicPartition,
       (maybeIncrementLeaderHW(leaderLog, currentTimeMs = currentTimeMs), isNewLeader)
     })
 
-    // Some delayed operations may be unblocked after HW changed.
-    if (leaderHWIncremented)
+    // Some delayed operations may be unblocked after HW changed. A delayed DeleteRecords waiting for the in-sync
+    // replicas may also be unblocked when the ISR shrinks.
+    if (leaderHWIncremented || delayedOperations.numDelayedDelete > 0)
       tryCompleteDelayedRequests()
 
     isNewLeader
@@ -774,8 +776,7 @@ class Partition(val topicPartition: TopicPartition,
     leaderEndOffset: Long,
     brokerEpoch: Long
   ): Unit = {
-    // No need to calculate low watermark if there is no delayed DeleteRecordsRequest
-    val oldLeaderLW = if (delayedOperations.numDelayedDelete > 0) lowWatermarkIfLeader else -1L
+    val prevFollowerStartOffset = replica.stateSnapshot.logStartOffset
     val prevFollowerEndOffset = replica.stateSnapshot.logEndOffset
 
     // Apply read lock here to avoid the race between ISR updates and the fetch requests from rebooted follower. It
@@ -790,10 +791,9 @@ class Partition(val topicPartition: TopicPartition,
       )
     })
 
-    val newLeaderLW = if (delayedOperations.numDelayedDelete > 0) lowWatermarkIfLeader else -1L
-    // check if the LW of the partition has incremented
-    // since the replica's logStartOffset may have incremented
-    val leaderLWIncremented = newLeaderLW > oldLeaderLW
+    // A delayed DeleteRecordsRequest may be unblocked if the replica's logStartOffset has incremented
+    val followerStartOffsetIncremented = delayedOperations.numDelayedDelete > 0 &&
+      replica.stateSnapshot.logStartOffset > prevFollowerStartOffset
 
     // Check if this in-sync replica needs to be added to the ISR.
     maybeExpandIsr(replica)
@@ -811,7 +811,7 @@ class Partition(val topicPartition: TopicPartition,
     }
 
     // some delayed operations may be unblocked after HW or LW changed
-    if (leaderLWIncremented || leaderHWIncremented)
+    if (followerStartOffsetIncremented || leaderHWIncremented)
       tryCompleteDelayedRequests()
 
     debug(s"Recorded replica ${replica.brokerId} log end offset (LEO) position " +
@@ -985,6 +985,29 @@ class Partition(val topicPartition: TopicPartition,
   }
 
   /**
+   * Check whether the replicas required by a DeleteRecords request have advanced their log start offset to
+   * requiredOffset. Returns whether the low watermark has reached requiredOffset, the error and the low watermark.
+   * Like a produce request with acks=all, an IN_SYNC_REPLICAS deletion fails with NOT_ENOUGH_REPLICAS_AFTER_APPEND
+   * if the ISR has shrunk below min.insync.replicas, since a replica that left the ISR may become the leader
+   * through the eligible leader replicas without having deleted the records.
+   */
+  def checkDeleteRecordsAcked(requiredOffset: Long, acks: DeleteRecordsAcks): (Boolean, Errors, Long) = {
+    leaderLogIfLocal match {
+      case Some(leaderLog) =>
+        val inSyncOnly = acks == DeleteRecordsAcks.IN_SYNC_REPLICAS
+        val lowWatermark = lowWatermarkIfLeader(inSyncOnly)
+        if (lowWatermark < requiredOffset)
+          (false, Errors.NONE, lowWatermark)
+        else if (inSyncOnly && partitionState.maximalIsr.size < effectiveMinIsr(leaderLog))
+          (true, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND, lowWatermark)
+        else
+          (true, Errors.NONE, lowWatermark)
+      case None =>
+        (false, Errors.NOT_LEADER_OR_FOLLOWER, DeleteRecordsResponse.INVALID_LOW_WATERMARK)
+    }
+  }
+
+  /**
    * Check and maybe increment the high watermark of the partition;
    * this function can be triggered when
    *
@@ -1060,16 +1083,24 @@ class Partition(val topicPartition: TopicPartition,
    * It is only used by leader broker to decide when DeleteRecordsRequest is satisfied. Its value is minimum logStartOffset of all live replicas
    * Low watermark will increase when the leader broker receives either FetchRequest or DeleteRecordsRequest.
    */
-  def lowWatermarkIfLeader: Long = {
+  def lowWatermarkIfLeader: Long = lowWatermarkIfLeader(inSyncOnly = false)
+
+  /**
+   * The smallest log start offset among the leader, the future replica, and either the replicas on alive brokers or,
+   * if inSyncOnly is true, the in-sync replicas.
+   */
+  def lowWatermarkIfLeader(inSyncOnly: Boolean): Long = {
     if (!isLeader)
       throw new NotLeaderOrFollowerException(s"Leader not local for partition $topicPartition on broker $localBrokerId")
 
     // lowWatermarkIfLeader may be called many times when a DeleteRecordsRequest is outstanding,
     // care has been taken to avoid generating unnecessary collections in this code
+    val curMaximalIsr = partitionState.maximalIsr
     var lowWaterMark = localLogOrException.logStartOffset
     remoteReplicas.foreach { replica =>
       val logStartOffset = replica.stateSnapshot.logStartOffset
-      if (metadataCache.hasAliveBroker(replica.brokerId) && logStartOffset < lowWaterMark) {
+      val counted = if (inSyncOnly) curMaximalIsr.contains(replica.brokerId) else metadataCache.hasAliveBroker(replica.brokerId)
+      if (counted && logStartOffset < lowWaterMark) {
         lowWaterMark = logStartOffset
       }
     }
@@ -1518,13 +1549,23 @@ class Partition(val topicPartition: TopicPartition,
    * Update logStartOffset and low watermark if 1) offset <= highWatermark and 2) it is the leader replica.
    * This function can trigger log segment deletion and log rolling.
    *
+   * With IN_SYNC_REPLICAS, fail without deleting if the ISR is smaller than min.insync.replicas.
+   *
    * Return low watermark of the partition.
    */
-  def deleteRecordsOnLeader(offset: Long): LogDeleteRecordsResult = inReadLock(leaderIsrUpdateLock, () => {
+  def deleteRecordsOnLeader(offset: Long, acks: DeleteRecordsAcks = DeleteRecordsAcks.ALL_LIVE_REPLICAS): LogDeleteRecordsResult = inReadLock(leaderIsrUpdateLock, () => {
     leaderLogIfLocal match {
       case Some(leaderLog) =>
         if (!leaderLog.config.delete && leaderLog.config.compact)
           throw new PolicyViolationException(s"Records of partition $topicPartition can not be deleted due to the configured policy")
+
+        val inSyncOnly = acks == DeleteRecordsAcks.IN_SYNC_REPLICAS
+        if (inSyncOnly) {
+          val minIsr = effectiveMinIsr(leaderLog)
+          if (partitionState.isr.size < minIsr)
+            throw new NotEnoughReplicasException(s"The size of the current ISR : ${partitionState.isr.size} " +
+              s"is insufficient to satisfy the min.isr requirement of $minIsr for partition $topicPartition")
+        }
 
         val convertedOffset = if (offset == DeleteRecordsRequest.HIGH_WATERMARK)
           leaderLog.highWatermark
@@ -1535,7 +1576,7 @@ class Partition(val topicPartition: TopicPartition,
           throw new OffsetOutOfRangeException(s"The offset $convertedOffset for partition $topicPartition is not valid")
 
         leaderLog.maybeIncrementLogStartOffset(convertedOffset, LogStartOffsetIncrementReason.ClientRecordDeletion)
-        new LogDeleteRecordsResult(convertedOffset, lowWatermarkIfLeader, Optional.empty())
+        new LogDeleteRecordsResult(convertedOffset, lowWatermarkIfLeader(inSyncOnly), Optional.empty())
       case None =>
         throw new NotLeaderOrFollowerException(s"Leader not local for partition $topicPartition on broker $localBrokerId")
     }
@@ -1711,7 +1752,8 @@ class Partition(val topicPartition: TopicPartition,
         }
       })
 
-      if (hwIncremented) {
+      // A delayed DeleteRecords waiting for the in-sync replicas may be unblocked when the ISR shrinks.
+      if (hwIncremented || delayedOperations.numDelayedDelete > 0) {
         tryCompleteDelayedRequests()
       }
 
