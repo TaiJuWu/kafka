@@ -54,6 +54,7 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -161,7 +162,7 @@ public class RaftEventSimulationTest {
         withVotersObservers(1, 5, 0, 5, (seed, numVoters, numObservers) -> {
             Cluster cluster = new Cluster(numVoters, numObservers, seed);
             MessageRouter router = new MessageRouter(cluster);
-            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster);
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
             cluster.startAll();
             schedulePolling(scheduler, cluster, 3, 5);
             scheduler.schedule(router::deliverAll, 0, 2, 1);
@@ -176,7 +177,7 @@ public class RaftEventSimulationTest {
         withVotersObserversIsGracefulShutdown(3, 5, 0, 5, (seed, numVoters, numObservers, isGracefulShutdown) -> {
             Cluster cluster = new Cluster(numVoters, numObservers, seed);
             MessageRouter router = new MessageRouter(cluster);
-            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster);
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
 
             cluster.startAll();
             schedulePolling(scheduler, cluster, 3, 5);
@@ -208,7 +209,7 @@ public class RaftEventSimulationTest {
         withVotersObservers(1, 5, 0, 5, (seed, numVoters, numObservers) -> {
             Cluster cluster = new Cluster(numVoters, numObservers, seed);
             MessageRouter router = new MessageRouter(cluster);
-            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster);
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
 
             cluster.startAll();
             schedulePolling(scheduler, cluster, 3, 5);
@@ -235,7 +236,7 @@ public class RaftEventSimulationTest {
         withVotersObservers(3, 5, 0, 5, (seed, numVoters, numObservers) -> {
             Cluster cluster = new Cluster(numVoters, numObservers, seed);
             MessageRouter router = new MessageRouter(cluster);
-            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster);
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
 
             cluster.startAll();
             schedulePolling(scheduler, cluster, 3, 5);
@@ -262,7 +263,7 @@ public class RaftEventSimulationTest {
             int numVoters = 5;
             Cluster cluster = new Cluster(numVoters, numObservers, seed);
             MessageRouter router = new MessageRouter(cluster);
-            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster);
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
 
             cluster.startAll();
             schedulePolling(scheduler, cluster, 3, 5);
@@ -309,8 +310,7 @@ public class RaftEventSimulationTest {
             int numVoters = 5;
             Cluster cluster = new Cluster(numVoters, numObservers, seed);
             MessageRouter router = new MessageRouter(cluster);
-            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster);
-            scheduler.addInvariant(new StableLeadership(cluster));
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
 
             router.filter(0, new DropOutboundRequestsTo(cluster.endpointsFromIds(Set.of(1, 3, 4))));
             router.filter(1, new DropOutboundRequestsTo(cluster.endpointsFromIds(Set.of(0, 2, 4))));
@@ -345,8 +345,7 @@ public class RaftEventSimulationTest {
             int numVoters = 5;
             Cluster cluster = new Cluster(numVoters, numObservers, seed);
             MessageRouter router = new MessageRouter(cluster);
-            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster);
-            scheduler.addInvariant(new StableLeadership(cluster));
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
 
             cluster.startAll();
             schedulePolling(scheduler, cluster, 3, 5);
@@ -374,11 +373,38 @@ public class RaftEventSimulationTest {
     }
 
     @Test
+    void leadershipWillNotChangeIfOnlyOneVoterCannotReachLeader() {
+        withVotersObservers(3, 5, 0, 3, (seed, numVoters, numObservers) -> {
+            Cluster cluster = new Cluster(numVoters, numObservers, seed);
+            MessageRouter router = new MessageRouter(cluster);
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
+
+            // No appends, so the isolated voter's log stays as up-to-date as the others and only PreVote
+            // prevents it from being elected
+            cluster.startAll();
+            schedulePolling(scheduler, cluster, 3, 5);
+            scheduler.schedule(router::deliverAll, 0, 2, 1);
+            scheduler.runUntil(cluster::hasConsistentLeader);
+            scheduler.runUntil(() -> cluster.allReachedHighWatermark(cluster.maxLogEndOffset()));
+
+            int leaderId = cluster.latestLeader().orElseThrow(() ->
+                new AssertionError("Failed to find current leader during setup")
+            );
+            // The isolated voter can reach every node except the leader, so its fetch times out and it starts pre-voting
+            int isolatedId = (leaderId + 1) % numVoters;
+            router.filter(isolatedId, new DropOutboundRequestsTo(cluster.endpointsFromIds(Set.of(leaderId))));
+
+            long endMs = cluster.time.milliseconds() + 3 * FETCH_TIMEOUT_MS;
+            scheduler.runUntil(() -> cluster.time.milliseconds() >= endMs);
+        });
+    }
+
+    @Test
     void canMakeProgressAfterBackToBackLeaderFailures() {
         withVotersObservers(3, 5, 0, 5, (seed, numVoters, numObservers) -> {
             Cluster cluster = new Cluster(numVoters, numObservers, seed);
             MessageRouter router = new MessageRouter(cluster);
-            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster);
+            EventScheduler scheduler = schedulerWithDefaultInvariants(cluster, router);
 
             cluster.startAll();
             schedulePolling(scheduler, cluster, 3, 5);
@@ -430,7 +456,7 @@ public class RaftEventSimulationTest {
         });
     }
 
-    private EventScheduler schedulerWithDefaultInvariants(Cluster cluster) {
+    private EventScheduler schedulerWithDefaultInvariants(Cluster cluster, MessageRouter router) {
         EventScheduler scheduler = new EventScheduler(cluster.random, cluster.time);
         scheduler.addInvariant(new MonotonicHighWatermark(cluster));
         scheduler.addInvariant(new MonotonicEpoch(cluster));
@@ -438,6 +464,7 @@ public class RaftEventSimulationTest {
         scheduler.addInvariant(new SingleLeader(cluster));
         scheduler.addInvariant(new SnapshotAtLogStart(cluster));
         scheduler.addInvariant(new LeaderNeverLoadSnapshot(cluster));
+        scheduler.addInvariant(new StableLeadership(cluster, router));
         scheduler.addValidation(new ConsistentCommittedData(cluster));
         return scheduler;
     }
@@ -992,6 +1019,11 @@ public class RaftEventSimulationTest {
     private interface NetworkFilter {
         boolean acceptInbound(RaftMessage message);
         boolean acceptOutbound(RaftMessage message);
+
+        /**
+         * Returns true if requests sent to the {@code destination} and their responses are delivered.
+         */
+        boolean canSendRequestsTo(InetSocketAddress destination);
     }
 
     private static class PermitAllTraffic implements NetworkFilter {
@@ -1005,6 +1037,11 @@ public class RaftEventSimulationTest {
         public boolean acceptOutbound(RaftMessage message) {
             return true;
         }
+
+        @Override
+        public boolean canSendRequestsTo(InetSocketAddress destination) {
+            return true;
+        }
     }
 
     private static class DropAllTraffic implements NetworkFilter {
@@ -1016,6 +1053,11 @@ public class RaftEventSimulationTest {
 
         @Override
         public boolean acceptOutbound(RaftMessage message) {
+            return false;
+        }
+
+        @Override
+        public boolean canSendRequestsTo(InetSocketAddress destination) {
             return false;
         }
     }
@@ -1054,6 +1096,11 @@ public class RaftEventSimulationTest {
                 return !unreachable.contains(destination);
             }
             return true;
+        }
+
+        @Override
+        public boolean canSendRequestsTo(InetSocketAddress destination) {
+            return !unreachable.contains(destination);
         }
     }
 
@@ -1140,41 +1187,94 @@ public class RaftEventSimulationTest {
     }
 
     /**
-     * This invariant currently checks that the leader does not change after the first successful election
-     * and should only be applied to tests where we expect leadership not to change (e.g. non-impactful
-     * routing filter changes, no network jitter)
+     * Checks that a new leader is not elected while the current leader is reachable by a majority of the voters.
+     *
+     * A follower which has fetched from the leader rejects pre-votes until its fetch timeout expires. A voter which
+     * has been able to fetch from the leader for longer than the fetch timeout has fetched from it, otherwise its
+     * fetch timeout would have expired. If a majority of the voters, including the leader, are such voters, no
+     * other node can get the pre-votes of a majority, so the leader must not change.
      */
     private static class StableLeadership implements Invariant {
         final Cluster cluster;
-        OptionalInt epochWithFirstLeader = OptionalInt.empty();
-        OptionalInt firstLeaderId = OptionalInt.empty();
+        final MessageRouter router;
+        final Map<Integer, Connection> connections = new HashMap<>();
+        final Map<Integer, Long> reachableSinceMs = new HashMap<>();
+        Optional<RaftNode> leader = Optional.empty();
+        int leaderEpoch = -1;
+        boolean isStable = false;
 
-        private StableLeadership(Cluster cluster) {
+        private record Connection(RaftNode follower, NetworkFilter followerFilter, NetworkFilter leaderFilter) {
+        }
+
+        private StableLeadership(Cluster cluster, MessageRouter router) {
             this.cluster = cluster;
+            this.router = router;
         }
 
         @Override
         public void verify() {
-            // KAFKA-18439: Currently this just checks the leader is never changed after the first successful election.
-            // KAFKA-18439 will generalize the invariant so it holds for all tests even if routing filters are changed.
-            // i.e. if the current leader is reachable by majority, we do not expect leadership to change
-            for (Map.Entry<Integer, PersistentState> nodeEntry : cluster.nodes.entrySet()) {
-                PersistentState state = nodeEntry.getValue();
-                Optional<ElectionState> electionState = state.store.readElectionState();
+            // The leader may have been killed or restarted between two events
+            boolean wasStable = isStable && leader.equals(cluster.nodeIfRunning(leader.get().nodeId));
 
-                electionState.ifPresent(election -> {
-                    if (election.hasLeader()) {
-                        // verify there were no leaders prior to this one
-                        if (epochWithFirstLeader.isEmpty()) {
-                            epochWithFirstLeader = OptionalInt.of(election.epoch());
-                            firstLeaderId = OptionalInt.of(election.leaderId());
-                        } else {
-                            assertEquals(epochWithFirstLeader.getAsInt(), election.epoch());
-                            assertEquals(firstLeaderId.getAsInt(), election.leaderId());
-                        }
+            cluster.running()
+                .stream()
+                .filter(node -> node.client.quorum().isLeader())
+                .max(Comparator.comparingInt(node -> node.client.quorum().epoch()))
+                .ifPresent(node -> {
+                    int epoch = node.client.quorum().epoch();
+                    if (epoch > leaderEpoch) {
+                        assertFalse(wasStable, () -> String.format(
+                            "Node %d was elected in epoch %d while the leader %d of epoch %d was reachable by a majority of the voters",
+                            node.nodeId, epoch, leader.get().nodeId, leaderEpoch));
+                        leader = Optional.of(node);
+                        leaderEpoch = epoch;
+                        connections.clear();
+                        reachableSinceMs.clear();
                     }
                 });
+
+            isStable = isStable();
+        }
+
+        private boolean isStable() {
+            if (leader.isEmpty() || !leader.equals(cluster.nodeIfRunning(leader.get().nodeId))) {
+                return false;
             }
+            RaftNode leaderNode = leader.get();
+            if (!leaderNode.client.quorum().isLeader() || leaderNode.client.quorum().epoch() != leaderEpoch) {
+                return false;
+            }
+
+            long nowMs = cluster.time.milliseconds();
+            int reachableVoters = 0;
+            for (Node voter : cluster.voters.values()) {
+                if (voter.id() == leaderNode.nodeId || nowMs - reachableSinceMs(leaderNode, voter, nowMs) >= FETCH_TIMEOUT_MS) {
+                    reachableVoters++;
+                }
+            }
+            return reachableVoters >= cluster.majoritySize();
+        }
+
+        /**
+         * Returns the time since which the voter has been able to fetch from the leader, or Long.MAX_VALUE if it cannot.
+         */
+        private long reachableSinceMs(RaftNode leaderNode, Node voter, long nowMs) {
+            Optional<RaftNode> follower = cluster.nodeIfRunning(voter.id());
+            NetworkFilter followerFilter = router.filters.get(voter.id());
+            NetworkFilter leaderFilter = router.filters.get(leaderNode.nodeId);
+            if (follower.isEmpty() ||
+                !followerFilter.canSendRequestsTo(Cluster.nodeAddress(cluster.voters.get(leaderNode.nodeId))) ||
+                !leaderFilter.canSendRequestsTo(Cluster.nodeAddress(voter))) {
+                connections.remove(voter.id());
+                return Long.MAX_VALUE;
+            }
+
+            Connection connection = new Connection(follower.get(), followerFilter, leaderFilter);
+            if (!connection.equals(connections.get(voter.id()))) {
+                connections.put(voter.id(), connection);
+                reachableSinceMs.put(voter.id(), nowMs);
+            }
+            return reachableSinceMs.get(voter.id());
         }
     }
 
