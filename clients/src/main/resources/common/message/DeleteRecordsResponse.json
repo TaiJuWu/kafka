@@ -40,7 +40,7 @@
         { "name": "PartitionIndex", "type": "int32", "versions": "0+", "mapKey": true,
           "about": "The partition index." },
         { "name": "LowWatermark", "type": "int64", "versions": "0+",
-          "about": "The smallest log start offset among the replicas the request waited for, or among every replica on an alive broker when it only waited for the leader." },
+          "about": "The smallest log start offset among the replicas the request waited for. When it only waited for the leader, this is the leader's log start offset." },
         { "name": "ErrorCode", "type": "int16", "versions": "0+",
           "about": "The deletion error code, or 0 if the deletion succeeded." }
       ]}

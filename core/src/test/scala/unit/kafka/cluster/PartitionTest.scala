@@ -4114,6 +4114,20 @@ class PartitionTest extends AbstractPartitionTest {
   }
 
   @Test
+  def testDeleteRecordsLowWatermarkWithLeaderAcks(): Unit = {
+    val follower = brokerId + 1
+    val replicas = Array(brokerId, follower)
+    setupLeaderForDeleteRecords(replicas, replicas)
+    fetchFollower(partition, replicaId = follower, fetchOffset = 10L)
+    assertEquals(10L, partition.localLogOrException.highWatermark)
+
+    // The follower has not advanced its log start offset, but the request only waits for the leader.
+    val result = partition.deleteRecordsOnLeader(5L, DeleteRecordsAcks.LEADER)
+    assertEquals(5L, result.lowWatermark)
+    assertEquals(0L, partition.lowWatermarkIfLeader)
+  }
+
+  @Test
   def testDeleteRecordsWithInSyncReplicasRejectedBelowMinIsr(): Unit = {
     val follower = brokerId + 1
     setupLeaderForDeleteRecords(Array(brokerId), Array(brokerId, follower))

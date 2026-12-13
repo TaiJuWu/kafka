@@ -1576,7 +1576,9 @@ class Partition(val topicPartition: TopicPartition,
           throw new OffsetOutOfRangeException(s"The offset $convertedOffset for partition $topicPartition is not valid")
 
         leaderLog.maybeIncrementLogStartOffset(convertedOffset, LogStartOffsetIncrementReason.ClientRecordDeletion)
-        new LogDeleteRecordsResult(convertedOffset, lowWatermarkIfLeader(inSyncOnly), Optional.empty())
+        // With LEADER the request only waits for the leader, so the low watermark is the leader's log start offset.
+        val lowWatermark = if (acks == DeleteRecordsAcks.LEADER) leaderLog.logStartOffset else lowWatermarkIfLeader(inSyncOnly)
+        new LogDeleteRecordsResult(convertedOffset, lowWatermark, Optional.empty())
       case None =>
         throw new NotLeaderOrFollowerException(s"Leader not local for partition $topicPartition on broker $localBrokerId")
     }

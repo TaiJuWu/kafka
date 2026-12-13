@@ -137,7 +137,8 @@ public class DeleteRecordsAcksIntegrationTest {
             stopFetching(follower);
 
             long lowWatermark = deleteRecords(admin, DeleteRecordsAcks.LEADER, 60000);
-            assertEquals(0, lowWatermark);
+            assertEquals(DELETE_OFFSET, lowWatermark);
+            assertEquals(0, logStartOffset(follower));
             assertEquals(DELETE_OFFSET, logStartOffset(leader));
             // The stalled follower is still in the ISR.
             assertTrue(ids(describe(admin).isr()).contains(follower));
