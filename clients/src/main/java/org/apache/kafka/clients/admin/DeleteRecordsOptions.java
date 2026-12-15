@@ -20,6 +20,7 @@ package org.apache.kafka.clients.admin;
 import org.apache.kafka.common.annotation.InterfaceAudience;
 
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Options for {@link Admin#deleteRecords(Map, DeleteRecordsOptions)}.
@@ -27,4 +28,19 @@ import java.util.Map;
 @InterfaceAudience.Public
 public class DeleteRecordsOptions extends AbstractOptions<DeleteRecordsOptions> {
 
+    private DeleteRecordsAcks acks = DeleteRecordsAcks.ALL_LIVE_REPLICAS;
+
+    /**
+     * Set the replicas to wait for before the deletion completes. Modes other than
+     * {@link DeleteRecordsAcks#ALL_LIVE_REPLICAS} fail with
+     * {@link org.apache.kafka.common.errors.UnsupportedVersionException} on brokers without DeleteRecords v3.
+     */
+    public DeleteRecordsOptions acks(DeleteRecordsAcks acks) {
+        this.acks = Objects.requireNonNull(acks);
+        return this;
+    }
+
+    public DeleteRecordsAcks acks() {
+        return acks;
+    }
 }

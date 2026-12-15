@@ -17,6 +17,7 @@
 
 package org.apache.kafka.common.requests;
 
+import org.apache.kafka.common.internals.UnsupportedProtocolFieldException;
 import org.apache.kafka.common.message.DeleteRecordsRequestData;
 import org.apache.kafka.common.message.DeleteRecordsRequestData.DeleteRecordsTopic;
 import org.apache.kafka.common.message.DeleteRecordsResponseData;
@@ -35,12 +36,16 @@ public class DeleteRecordsRequest extends AbstractRequest {
         private final DeleteRecordsRequestData data;
 
         public Builder(DeleteRecordsRequestData data) {
-            super(ApiKeys.DELETE_RECORDS);
+            // Version 3 is unstable until KIP-1343 is released, so it is only used when Acks needs it.
+            super(ApiKeys.DELETE_RECORDS, data.acks() != 0);
             this.data = data;
         }
 
         @Override
         public DeleteRecordsRequest build(short version) {
+            if (data.acks() != 0 && version < 3) {
+                throw new UnsupportedProtocolFieldException("Acks", apiKey().name(), version, 3);
+            }
             return new DeleteRecordsRequest(data, version);
         }
 

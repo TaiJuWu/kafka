@@ -16,11 +16,13 @@
  */
 package org.apache.kafka.clients.admin.internals;
 
+import org.apache.kafka.clients.admin.DeleteRecordsAcks;
 import org.apache.kafka.clients.admin.DeletedRecords;
 import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.admin.internals.AdminApiLookupStrategy.LookupResult;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.apache.kafka.common.message.DeleteRecordsRequestData;
 import org.apache.kafka.common.message.DeleteRecordsResponseData;
 import org.apache.kafka.common.message.MetadataResponseData;
@@ -35,6 +37,8 @@ import org.apache.kafka.common.requests.MetadataResponse;
 import org.apache.kafka.common.utils.internals.LogContext;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -50,6 +54,7 @@ import static java.util.Collections.emptySet;
 import static java.util.Collections.singleton;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class DeleteRecordsHandlerTest {
@@ -72,12 +77,30 @@ public class DeleteRecordsHandlerTest {
 
     @Test
     public void testBuildRequestSimple() {
-        DeleteRecordsHandler handler = new DeleteRecordsHandler(recordsToDelete, logContext, timeout);
+        DeleteRecordsHandler handler = new DeleteRecordsHandler(recordsToDelete, logContext, timeout, DeleteRecordsAcks.ALL_LIVE_REPLICAS);
         DeleteRecordsRequest request = handler.buildBatchedRequest(node1.id(), Set.of(t0p0, t0p1)).build();
         List<DeleteRecordsRequestData.DeleteRecordsTopic> topics = request.data().topics();
         assertEquals(1, topics.size());
         DeleteRecordsRequestData.DeleteRecordsTopic topic = topics.get(0);
         assertEquals(2, topic.partitions().size());
+        assertEquals(DeleteRecordsAcks.ALL_LIVE_REPLICAS.id(), request.data().acks());
+    }
+
+    @ParameterizedTest
+    @EnumSource(DeleteRecordsAcks.class)
+    public void testBuildRequestWithAcks(DeleteRecordsAcks acks) {
+        DeleteRecordsHandler handler = new DeleteRecordsHandler(recordsToDelete, logContext, timeout, acks);
+        DeleteRecordsRequest.Builder builder = handler.buildBatchedRequest(node1.id(), Set.of(t0p0));
+        DeleteRecordsRequest request = builder.build();
+        assertEquals(acks.id(), request.data().acks());
+        // A non-default mode cannot be sent to a broker without DeleteRecords v3.
+        if (acks == DeleteRecordsAcks.ALL_LIVE_REPLICAS) {
+            assertEquals(ApiKeys.DELETE_RECORDS.latestVersion(false), request.version());
+            assertEquals(acks.id(), builder.build((short) 2).data().acks());
+        } else {
+            assertEquals(3, request.version());
+            assertThrows(UnsupportedVersionException.class, () -> builder.build((short) 2));
+        }
     }
 
     @Test
@@ -228,7 +251,7 @@ public class DeleteRecordsHandlerTest {
         metadataResponseData.topics().add(topicMetadata);
         MetadataResponse metadataResponse = new MetadataResponse(metadataResponseData, ApiKeys.METADATA.latestVersion());
 
-        DeleteRecordsHandler handler = new DeleteRecordsHandler(recordsToDelete, logContext, timeout);
+        DeleteRecordsHandler handler = new DeleteRecordsHandler(recordsToDelete, logContext, timeout, DeleteRecordsAcks.ALL_LIVE_REPLICAS);
         AdminApiLookupStrategy<TopicPartition> strategy = handler.lookupStrategy();
         assertInstanceOf(PartitionLeaderStrategy.class, strategy);
         PartitionLeaderStrategy specificStrategy = (PartitionLeaderStrategy) strategy;
@@ -284,7 +307,7 @@ public class DeleteRecordsHandlerTest {
 
     private AdminApiHandler.ApiResult<TopicPartition, DeletedRecords> handleResponse(DeleteRecordsResponse response) {
         DeleteRecordsHandler handler =
-                new DeleteRecordsHandler(recordsToDelete, logContext, timeout);
+                new DeleteRecordsHandler(recordsToDelete, logContext, timeout, DeleteRecordsAcks.ALL_LIVE_REPLICAS);
         return handler.handleResponse(node1, recordsToDelete.keySet(), response);
     }
 

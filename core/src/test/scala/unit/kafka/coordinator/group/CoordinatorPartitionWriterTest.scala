@@ -17,6 +17,7 @@
 package kafka.coordinator.group
 
 import kafka.server.ReplicaManager
+import org.apache.kafka.clients.admin.DeleteRecordsAcks
 import org.apache.kafka.common.{TopicIdPartition, TopicPartition, Uuid}
 import org.apache.kafka.common.compress.Compression
 import org.apache.kafka.common.errors.NotLeaderOrFollowerException
@@ -465,7 +466,8 @@ class CoordinatorPartitionWriterTest {
       ArgumentMatchers.anyLong(),
       ArgumentMatchers.any(),
       callbackCapture.capture(),
-      ArgumentMatchers.eq(true)
+      ArgumentMatchers.eq(true),
+      ArgumentMatchers.eq(DeleteRecordsAcks.ALL_LIVE_REPLICAS)
     )).thenAnswer { _ =>
       callbackCapture.getValue.apply(Map(
         new TopicPartition("random-topic", 0) -> new DeleteRecordsPartitionResult()
@@ -485,7 +487,8 @@ class CoordinatorPartitionWriterTest {
       ArgumentMatchers.anyLong(),
       ArgumentMatchers.any(),
       callbackCapture.capture(),
-      ArgumentMatchers.eq(true)
+      ArgumentMatchers.eq(true),
+      ArgumentMatchers.eq(DeleteRecordsAcks.ALL_LIVE_REPLICAS)
     )).thenAnswer { _ =>
       callbackCapture.getValue.apply(Map[TopicPartition, DeleteRecordsPartitionResult]())
     }
@@ -513,7 +516,8 @@ class CoordinatorPartitionWriterTest {
       ArgumentMatchers.anyLong(),
       ArgumentMatchers.any(),
       callbackCapture.capture(),
-      ArgumentMatchers.eq(true)
+      ArgumentMatchers.eq(true),
+      ArgumentMatchers.eq(DeleteRecordsAcks.ALL_LIVE_REPLICAS)
     )).thenAnswer { _ =>
       callbackCapture.getValue.apply(Map(
         new TopicPartition("random-topic", 0) -> new DeleteRecordsPartitionResult()

@@ -16,6 +16,7 @@
  */
 package org.apache.kafka.clients.admin.internals;
 
+import org.apache.kafka.clients.admin.DeleteRecordsAcks;
 import org.apache.kafka.clients.admin.DeletedRecords;
 import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.admin.internals.AdminApiHandler.Batched;
@@ -50,15 +51,17 @@ public final class DeleteRecordsHandler extends Batched<TopicPartition, DeletedR
     private final AdminApiLookupStrategy<TopicPartition> lookupStrategy;
 
     private final int timeout;
+    private final DeleteRecordsAcks acks;
 
     public DeleteRecordsHandler(
             Map<TopicPartition, RecordsToDelete> recordsToDelete,
-            LogContext logContext, int timeout
+            LogContext logContext, int timeout, DeleteRecordsAcks acks
     ) {
         this.recordsToDelete = recordsToDelete;
         this.log = logContext.logger(DeleteRecordsHandler.class);
         this.lookupStrategy = new PartitionLeaderStrategy(logContext);
         this.timeout = timeout;
+        this.acks = acks;
     }
 
     @Override
@@ -94,7 +97,8 @@ public final class DeleteRecordsHandler extends Batched<TopicPartition, DeletedR
 
         DeleteRecordsRequestData data = new DeleteRecordsRequestData()
                 .setTopics(new ArrayList<>(deletionsForTopic.values()))
-                .setTimeoutMs(timeout);
+                .setTimeoutMs(timeout)
+                .setAcks(acks.id());
         return new DeleteRecordsRequest.Builder(data);
     }
 

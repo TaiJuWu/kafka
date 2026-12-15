@@ -22,6 +22,7 @@ import org.apache.kafka.server.quota.QuotaFactory.QuotaManagers
 import kafka.server.ReplicaManager.{createLogReadResult, isListOffsetsTimestampUnsupported}
 import kafka.server.share.DelayedShareFetch
 import kafka.utils._
+import org.apache.kafka.clients.admin.DeleteRecordsAcks
 import org.apache.kafka.common.{IsolationLevel, Node, TopicIdPartition, TopicPartition, Uuid}
 import org.apache.kafka.common.errors._
 import org.apache.kafka.common.internals.{Plugin, Topic}
@@ -1046,7 +1047,8 @@ class ReplicaManager(val config: KafkaConfig,
    * Delete records on leader replicas of the partition, and wait for delete records operation be propagated to other replicas;
    * the callback function will be triggered either when timeout or logStartOffset of all live replicas have reached the specified offset
    */
-  private def deleteRecordsOnLocalLog(offsetPerPartition: Map[TopicPartition, Long], allowInternalTopicDeletion: Boolean): Map[TopicPartition, LogDeleteRecordsResult] = {
+  private def deleteRecordsOnLocalLog(offsetPerPartition: Map[TopicPartition, Long], allowInternalTopicDeletion: Boolean,
+                                      acks: DeleteRecordsAcks): Map[TopicPartition, LogDeleteRecordsResult] = {
     trace("Delete records on local logs to offsets [%s]".format(offsetPerPartition))
     offsetPerPartition.map { case (topicPartition, requestedOffset) =>
       // reject delete records operation for internal topics unless allowInternalTopicDeletion is true
@@ -1055,13 +1057,14 @@ class ReplicaManager(val config: KafkaConfig,
       } else {
         try {
           val partition = getPartitionOrException(topicPartition)
-          val logDeleteResult = partition.deleteRecordsOnLeader(requestedOffset)
+          val logDeleteResult = partition.deleteRecordsOnLeader(requestedOffset, acks)
           (topicPartition, logDeleteResult)
         } catch {
           case e@ (_: UnknownTopicOrPartitionException |
                    _: NotLeaderOrFollowerException |
                    _: PolicyViolationException |
-                   _: KafkaStorageException) =>
+                   _: KafkaStorageException |
+                   _: NotEnoughReplicasException) =>
             (topicPartition, new LogDeleteRecordsResult(-1L, -1L, Optional.of(e)))
           case e: OffsetOutOfRangeException =>
             debug("Error processing delete records operation on partition %s".format(topicPartition), e)
@@ -1079,8 +1082,10 @@ class ReplicaManager(val config: KafkaConfig,
   //
   // 1. the delete records operation on this partition is successful
   // 2. low watermark of this partition is smaller than the specified offset
-  private def delayedDeleteRecordsRequired(localDeleteRecordsResults: Map[TopicPartition, LogDeleteRecordsResult]): Boolean = {
-    localDeleteRecordsResults.exists{ case (_, deleteRecordsResult) =>
+  // 3. the request does not only wait for the leader
+  private def delayedDeleteRecordsRequired(localDeleteRecordsResults: Map[TopicPartition, LogDeleteRecordsResult],
+                                           acks: DeleteRecordsAcks): Boolean = {
+    acks != DeleteRecordsAcks.LEADER && localDeleteRecordsResults.exists{ case (_, deleteRecordsResult) =>
       deleteRecordsResult.exception.isEmpty && deleteRecordsResult.lowWatermark < deleteRecordsResult.requestedOffset
     }
   }
@@ -1263,9 +1268,10 @@ class ReplicaManager(val config: KafkaConfig,
   def deleteRecords(timeout: Long,
                     offsetPerPartition: Map[TopicPartition, Long],
                     responseCallback: Map[TopicPartition, DeleteRecordsPartitionResult] => Unit,
-                    allowInternalTopicDeletion: Boolean = false): Unit = {
+                    allowInternalTopicDeletion: Boolean = false,
+                    acks: DeleteRecordsAcks = DeleteRecordsAcks.ALL_LIVE_REPLICAS): Unit = {
     val timeBeforeLocalDeleteRecords = time.milliseconds
-    val localDeleteRecordsResults = deleteRecordsOnLocalLog(offsetPerPartition, allowInternalTopicDeletion)
+    val localDeleteRecordsResults = deleteRecordsOnLocalLog(offsetPerPartition, allowInternalTopicDeletion, acks)
     debug("Delete records on local log in %d ms".format(time.milliseconds - timeBeforeLocalDeleteRecords))
 
     val deleteRecordsStatus = localDeleteRecordsResults.map { case (topicPartition, result) =>
@@ -1278,18 +1284,11 @@ class ReplicaManager(val config: KafkaConfig,
             .setPartitionIndex(topicPartition.partition)) // response status
     }
 
-    if (delayedDeleteRecordsRequired(localDeleteRecordsResults)) {
+    if (delayedDeleteRecordsRequired(localDeleteRecordsResults, acks)) {
       def onAcks(topicPartition: TopicPartition, status: DeleteRecordsPartitionStatus): Unit = {
         val (lowWatermarkReached, error, lw) = getPartition(topicPartition) match {
           case online: HostedPartition.Online[Partition] =>
-            val partition = online.partition
-            partition.leaderLogIfLocal match {
-              case Some(_) =>
-                val leaderLW = partition.lowWatermarkIfLeader
-                (leaderLW >= status.requiredOffset, Errors.NONE, leaderLW)
-              case None =>
-                (false, Errors.NOT_LEADER_OR_FOLLOWER, DeleteRecordsResponse.INVALID_LOW_WATERMARK)
-            }
+            online.partition.checkDeleteRecordsAcked(status.requiredOffset, acks)
 
           case _: HostedPartition.Offline[Partition] =>
             (false, Errors.KAFKA_STORAGE_ERROR, DeleteRecordsResponse.INVALID_LOW_WATERMARK)
