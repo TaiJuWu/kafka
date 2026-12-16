@@ -909,8 +909,8 @@ public class GroupCoordinatorService implements GroupCoordinator {
                         return topicData;
                     })
                     .iterator()));
-        // don't uninitialize share group state here, as we regard this alter share group offsets
-        // request failed.
+        // Don't uninitialize the share group state here. The partitions stay initializing with the altered start
+        // offsets, so a later heartbeat retries their initialization with them.
         return data;
     }
 

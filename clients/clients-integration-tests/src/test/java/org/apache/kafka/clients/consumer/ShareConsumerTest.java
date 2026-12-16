@@ -20,6 +20,8 @@ import kafka.server.BrokerServer;
 import kafka.server.KafkaBroker;
 
 import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.AlterShareGroupOffsetsOptions;
+import org.apache.kafka.clients.admin.NewPartitionReassignment;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.RecordsToDelete;
@@ -28,7 +30,9 @@ import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.GroupState;
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
@@ -84,6 +88,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.kafka.test.TestUtils.DEFAULT_MAX_WAIT_MS;
@@ -2447,6 +2452,255 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
             assertEquals(6, received.stream().filter(v -> v.startsWith("empty1-")).count(),
                 "the partition added while the group had no member did not start at offset 0");
         }
+    }
+
+    /**
+     * The offsets of a share partition which is not initialized yet are altered while the share coordinator
+     * cannot be reached, so the alter fails. When members subscribe, the initialization is retried, and it must
+     * use the start offset given to the alter.
+     */
+    @ClusterTest(
+        brokers = 3,
+        serverProperties = {
+            @ClusterConfigProperty(key = "offsets.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "offsets.topic.replication.factor", value = "3"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.replication.factor", value = "1"),
+            @ClusterConfigProperty(key = "offsets.commit.timeout.ms", value = "2000"),
+            @ClusterConfigProperty(key = "group.share.initialize.retry.interval.ms", value = "2000")
+        }
+    )
+    @Timeout(300)
+    public void testRetriedInitializationUsesAlteredStartOffset() throws Exception {
+        String groupId = "alter-retry-group";
+        String topic = "alter-retry-topic";
+        alterShareAutoOffsetReset(groupId, "latest");
+
+        try (Admin admin = createAdminClient();
+             Producer<byte[], byte[]> producer = createProducer()) {
+            int shareCoordinator = createTopicAwayFromShareCoordinator(admin, topic);
+            produceValues(producer, topic, "old", 100);
+
+            cluster.shutdownBroker(shareCoordinator);
+            assertAlterShareGroupOffsetsFails(admin, groupId, Map.of(new TopicPartition(topic, 0), 50L));
+            cluster.startBroker(shareCoordinator);
+
+            assertEquals(valuesFrom("old", 50, 100), consumeWithTwoConsumers(groupId, topic, 20000));
+        }
+    }
+
+    /**
+     * The offsets of a share partition which the group has consumed are altered while the share coordinator cannot
+     * be reached, so the alter fails, but the share coordinator may still apply it later. The partition must not be
+     * delivered from its old state in the meantime, so no acknowledgement is lost and nothing is delivered again
+     * after the group rejoins.
+     */
+    @ClusterTest(
+        brokers = 3,
+        serverProperties = {
+            @ClusterConfigProperty(key = "offsets.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "offsets.topic.replication.factor", value = "3"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.replication.factor", value = "1"),
+            @ClusterConfigProperty(key = "offsets.commit.timeout.ms", value = "2000"),
+            @ClusterConfigProperty(key = "group.share.initialize.retry.interval.ms", value = "2000")
+        }
+    )
+    @Timeout(300)
+    public void testFailedAlterOfConsumedPartitionDoesNotRedeliverRecords() throws Exception {
+        String groupId = "alter-consumed-group";
+        String topic = "alter-consumed-topic";
+        alterShareAutoOffsetReset(groupId, "earliest");
+
+        try (Admin admin = createAdminClient();
+             Producer<byte[], byte[]> producer = createProducer()) {
+            int shareCoordinator = createTopicAwayFromShareCoordinator(admin, topic);
+            produceValues(producer, topic, "old", 100);
+            assertEquals(valuesFrom("old", 0, 100), consumeWithTwoConsumers(groupId, topic, 20000));
+            waitForEmptyShareGroup(admin, groupId);
+
+            cluster.shutdownBroker(shareCoordinator);
+            assertAlterShareGroupOffsetsFails(admin, groupId, Map.of(new TopicPartition(topic, 0), 50L));
+            cluster.startBroker(shareCoordinator);
+            produceValues(producer, topic, "new", 10);
+
+            Set<String> expected = valuesFrom("old", 50, 100);
+            expected.addAll(valuesFrom("new", 0, 10));
+            assertEquals(expected, consumeWithTwoConsumers(groupId, topic, 30000));
+            waitForEmptyShareGroup(admin, groupId);
+            assertEquals(Set.of(), consumeWithTwoConsumers(groupId, topic, 20000));
+        }
+    }
+
+    /**
+     * Members subscribe while the initialization done by an alter is still being retried, so a heartbeat retries
+     * the initialization too, with a newer state epoch that fences the request of the alter. Whichever request
+     * initializes the share partition, it must start at the offset given to the alter.
+     */
+    @ClusterTest(
+        brokers = 3,
+        serverProperties = {
+            @ClusterConfigProperty(key = "offsets.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "offsets.topic.replication.factor", value = "3"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.replication.factor", value = "1"),
+            @ClusterConfigProperty(key = "offsets.commit.timeout.ms", value = "2000"),
+            @ClusterConfigProperty(key = "group.share.initialize.retry.interval.ms", value = "2000")
+        }
+    )
+    @Timeout(300)
+    public void testAlterRacingWithRetriedInitializationUsesAlteredStartOffset() throws Exception {
+        String groupId = "alter-race-group";
+        String topic = "alter-race-topic";
+        TopicPartition tp0 = new TopicPartition(topic, 0);
+        alterShareAutoOffsetReset(groupId, "latest");
+
+        try (Admin admin = createAdminClient();
+             Producer<byte[], byte[]> producer = createProducer()) {
+            int shareCoordinator = createTopicAwayFromShareCoordinator(admin, topic);
+            produceValues(producer, topic, "old", 100);
+
+            cluster.shutdownBroker(shareCoordinator);
+            KafkaFuture<Void> alter = admin.alterShareGroupOffsets(groupId, Map.of(tp0, 50L),
+                new AlterShareGroupOffsetsOptions().timeoutMs(90000)).all();
+            Set<String> received = new HashSet<>();
+            try (ShareConsumer<byte[], byte[]> consumer1 = createShareConsumer(groupId);
+                 ShareConsumer<byte[], byte[]> consumer2 = createShareConsumer(groupId)) {
+                List<ShareConsumer<byte[], byte[]>> consumers = List.of(consumer1, consumer2);
+                consumer1.subscribe(Set.of(topic));
+                consumer2.subscribe(Set.of(topic));
+                pollValues(consumers, 10000, received);
+                cluster.startBroker(shareCoordinator);
+                pollUntilAssigned(consumers, groupId, tp0, received);
+                pollValues(consumers, 20000, received);
+            }
+            waitForCondition(alter::isDone, 90000, () -> "the alter did not complete");
+            assertEquals(valuesFrom("old", 50, 100), received);
+        }
+    }
+
+    /**
+     * The offsets of two share partitions whose states are on different share coordinators are altered while one
+     * of the share coordinators cannot be reached, so only one of the initializations succeeds. When members
+     * subscribe, the initializations are retried, and the share partition which succeeded must still start at the
+     * offset given to the alter.
+     */
+    @ClusterTest(
+        brokers = 3,
+        serverProperties = {
+            @ClusterConfigProperty(key = "offsets.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "offsets.topic.replication.factor", value = "3"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.num.partitions", value = "3"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.replication.factor", value = "1"),
+            @ClusterConfigProperty(key = "offsets.commit.timeout.ms", value = "2000"),
+            @ClusterConfigProperty(key = "group.share.initialize.retry.interval.ms", value = "2000")
+        }
+    )
+    @Timeout(300)
+    public void testPartiallySuccessfulAlterKeepsAlteredStartOffset() throws Exception {
+        String groupId = "alter-partial-group";
+        String topic = "alter-partial-topic";
+        alterShareAutoOffsetReset(groupId, "earliest");
+
+        try (Admin admin = createAdminClient();
+             Producer<byte[], byte[]> producer = createProducer()) {
+            int groupCoordinator = topicPartitionLeader(admin, Topic.GROUP_METADATA_TOPIC_NAME, 0).get(0);
+            int down = (groupCoordinator + 1) % 3;
+            int up = (groupCoordinator + 2) % 3;
+            List<Integer> replicas = new ArrayList<>(List.of(0, 1, 2));
+            replicas.remove(Integer.valueOf(down));
+            Map<Integer, List<Integer>> assignment = new HashMap<>();
+            for (int partition = 0; partition < 6; partition++) {
+                assignment.put(partition, replicas);
+            }
+            admin.createTopics(List.of(new NewTopic(topic, assignment))).all().get();
+            cluster.waitTopicCreation(topic, 6);
+            Uuid topicId = admin.describeTopics(List.of(topic)).allTopicNames().get().get(topic).topicId();
+
+            // Two share partitions whose states are on different partitions of the share state topic.
+            int succeeding = 0;
+            int failing = -1;
+            for (int partition = 1; partition < 6 && failing < 0; partition++) {
+                if (statePartition(groupId, topicId, partition) != statePartition(groupId, topicId, succeeding)) {
+                    failing = partition;
+                }
+            }
+            assertTrue(failing > 0, "no two partitions have their states on different partitions");
+            moveStatePartition(admin, statePartition(groupId, topicId, succeeding), up);
+            moveStatePartition(admin, statePartition(groupId, topicId, failing), down);
+            produceValues(producer, topic, succeeding, "succeeding", 100);
+            produceValues(producer, topic, failing, "failing", 100);
+
+            cluster.shutdownBroker(down);
+            assertAlterShareGroupOffsetsFails(admin, groupId,
+                Map.of(new TopicPartition(topic, succeeding), 50L, new TopicPartition(topic, failing), 50L));
+
+            Set<String> received = new HashSet<>();
+            try (ShareConsumer<byte[], byte[]> consumer1 = createShareConsumer(groupId);
+                 ShareConsumer<byte[], byte[]> consumer2 = createShareConsumer(groupId)) {
+                List<ShareConsumer<byte[], byte[]>> consumers = List.of(consumer1, consumer2);
+                consumer1.subscribe(Set.of(topic));
+                consumer2.subscribe(Set.of(topic));
+                pollValues(consumers, 15000, received);
+                cluster.startBroker(down);
+                pollUntilAssigned(consumers, groupId, new TopicPartition(topic, succeeding), received);
+                pollValues(consumers, 20000, received);
+            }
+            assertEquals(valuesFrom("succeeding", 50, 100),
+                received.stream().filter(value -> value.startsWith("succeeding-")).collect(Collectors.toSet()));
+        }
+    }
+
+    private int createTopicAwayFromShareCoordinator(Admin admin, String topic) throws Exception {
+        // The warmup has created the share state topic, which has a single partition on one broker.
+        int shareCoordinator = topicPartitionLeader(admin, Topic.SHARE_GROUP_STATE_TOPIC_NAME, 0).get(0);
+        List<Integer> replicas = new ArrayList<>(List.of(0, 1, 2));
+        replicas.remove(Integer.valueOf(shareCoordinator));
+        admin.createTopics(List.of(new NewTopic(topic, Map.of(0, replicas)))).all().get();
+        cluster.waitTopicCreation(topic, 1);
+        return shareCoordinator;
+    }
+
+    private void assertAlterShareGroupOffsetsFails(Admin admin, String groupId, Map<TopicPartition, Long> offsets) {
+        assertThrows(ExecutionException.class, () -> admin.alterShareGroupOffsets(groupId, offsets,
+            new AlterShareGroupOffsetsOptions().timeoutMs(20000)).all().get());
+    }
+
+    private Set<String> consumeWithTwoConsumers(String groupId, String topic, long durationMs) throws InterruptedException {
+        Set<String> received = new HashSet<>();
+        try (ShareConsumer<byte[], byte[]> consumer1 = createShareConsumer(groupId);
+             ShareConsumer<byte[], byte[]> consumer2 = createShareConsumer(groupId)) {
+            List<ShareConsumer<byte[], byte[]>> consumers = List.of(consumer1, consumer2);
+            consumer1.subscribe(Set.of(topic));
+            consumer2.subscribe(Set.of(topic));
+            pollUntilAssigned(consumers, groupId, new TopicPartition(topic, 0), received);
+            pollValues(consumers, durationMs, received);
+        }
+        return received;
+    }
+
+    private void waitForEmptyShareGroup(Admin admin, String groupId) throws InterruptedException {
+        waitForCondition(() -> admin.describeShareGroups(List.of(groupId)).describedGroups().get(groupId).get()
+            .groupState() == GroupState.EMPTY, 60000, () -> groupId + " did not become empty");
+    }
+
+    private static int statePartition(String groupId, Uuid topicId, int partition) {
+        return Utils.abs(SharePartitionKey.asCoordinatorKey(groupId, topicId, partition).hashCode()) % 3;
+    }
+
+    private void moveStatePartition(Admin admin, int partition, int broker) throws Exception {
+        TopicPartition statePartition = new TopicPartition(Topic.SHARE_GROUP_STATE_TOPIC_NAME, partition);
+        admin.alterPartitionReassignments(Map.of(statePartition, Optional.of(new NewPartitionReassignment(List.of(broker))))).all().get();
+        waitForCondition(() -> topicPartitionLeader(admin, Topic.SHARE_GROUP_STATE_TOPIC_NAME, partition).equals(List.of(broker)),
+            60000, () -> statePartition + " did not move to broker " + broker);
+    }
+
+    private static Set<String> valuesFrom(String prefix, int from, int to) {
+        Set<String> values = new HashSet<>();
+        for (int i = from; i < to; i++) {
+            values.add(prefix + "-" + i);
+        }
+        return values;
     }
 
     private void produceValues(Producer<byte[], byte[]> producer, String topic, String prefix, int count) {

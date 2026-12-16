@@ -35563,9 +35563,10 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
-    public void testShareGroupHeartbeatRetriesFailedAlterOffsetsFromZero() {
-        // alterShareGroupOffsets adds partition 0 of a brand-new topic to the initializing topics, and its request
-        // fails. The topic gains a partition, and a member subscribes. Both partitions start at 0.
+    public void testShareGroupHeartbeatRetriesFailedAlterOffsetsWithAlteredStartOffset() {
+        // alterShareGroupOffsets sets partition 0 of a brand-new topic to 50, and its request fails. The topic gains a
+        // partition, and a member subscribes. Partition 0 is retried at 50. Partition 1 starts at 0, as the topic is
+        // known to the group.
         int initRetryTimeoutMs = 10;
         MockTime time = new MockTime();
         MockPartitionAssignor assignor = new MockPartitionAssignor("range");
@@ -35584,17 +35585,50 @@ public class GroupMetadataManagerTest {
             .addTopic(t1Uuid, t1Name, 1)
             .buildCoordinatorMetadataImage());
         context.replay(GroupCoordinatorRecordHelpers.newShareGroupEpochRecord(groupId, 1, 0));
-        List<CoordinatorRecord> records = new ArrayList<>();
-        context.groupMetadataManager.addInitializingTopicsRecords(groupId, records,
-            Map.of(t1Uuid, new InitMapValue(t1Name, Set.of(0), time.milliseconds())));
-        records.forEach(context::replay);
+        context.groupMetadataManager.alterShareGroupOffsets(groupId, alterShareGroupOffsetsTopics(t1Name, Map.of(0, 50L)))
+            .records().forEach(context::replay);
 
         context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), new MetadataImageBuilder()
             .addTopic(t1Uuid, t1Name, 2)
             .buildCoordinatorMetadataImage());
         assertEquals(Map.of(1, 0L), initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
         time.setCurrentTimeMs(time.milliseconds() + initRetryTimeoutMs + 1);
-        assertEquals(Map.of(0, 0L, 1, 0L), initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
+        assertEquals(Map.of(0, 50L, 1, 0L), initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
+    }
+
+    @Test
+    public void testShareGroupHeartbeatRetriesFailedAlterOffsetsOfInitializedPartitions() {
+        // Both partitions are initialized when their offsets are altered, and the alter fails, possibly for only some of
+        // them. They are not assigned until a heartbeat retries their initialization, which uses the altered offsets.
+        int initRetryTimeoutMs = 10;
+        MockTime time = new MockTime();
+        MockPartitionAssignor assignor = new MockPartitionAssignor("range");
+        assignor.prepareGroupAssignment(new GroupAssignment(Map.of()));
+        GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
+            .withShareGroupAssignor(assignor)
+            .withTime(time)
+            .withConfig(GroupCoordinatorConfig.OFFSET_COMMIT_TIMEOUT_MS_CONFIG, initRetryTimeoutMs - 1)
+            .withConfig(GroupCoordinatorConfig.SHARE_GROUP_INITIALIZE_RETRY_INTERVAL_MS_CONFIG, initRetryTimeoutMs)
+            .build();
+
+        Uuid t1Uuid = Uuid.randomUuid();
+        String t1Name = "t1";
+        String groupId = "share-group";
+        context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), new MetadataImageBuilder()
+            .addTopic(t1Uuid, t1Name, 2)
+            .buildCoordinatorMetadataImage());
+        context.replay(GroupCoordinatorRecordHelpers.newShareGroupEpochRecord(groupId, 1, 0));
+        context.replay(GroupCoordinatorRecordHelpers.newShareGroupStatePartitionMetadataRecord(groupId,
+            Map.of(), Map.of(t1Uuid, new InitMapValue(t1Name, Set.of(0, 1), 1)), Map.of(), Map.of()));
+
+        context.groupMetadataManager.alterShareGroupOffsets(groupId, alterShareGroupOffsetsTopics(t1Name, Map.of(0, 50L, 1, 60L)))
+            .records().forEach(context::replay);
+        assertEquals(Map.of(), context.groupMetadataManager.initializedShareGroupPartitions(groupId));
+
+        // Within the initialize retry interval, the heartbeat does not retry the initialization of the alter.
+        assertTrue(shareGroupHeartbeatOfNewMember(context, groupId, t1Name).response().getValue().isEmpty());
+        time.setCurrentTimeMs(time.milliseconds() + initRetryTimeoutMs + 1);
+        assertEquals(Map.of(0, 50L, 1, 60L), initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
     }
 
     @Test
@@ -35644,8 +35678,10 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
-    public void testAlterShareGroupOffsetsDoesNotStoreStartOffsetsOfInitializedPartitions() {
-        // The heartbeat never initializes an initialized partition again, so a start offset stored for it would stay.
+    public void testAlterShareGroupOffsetsReinitializesInitializedPartitions() {
+        // Partition 0 is initialized and partition 1 is being initialized at -1. The altered start offsets replace the
+        // stored one, and partition 0 is not initialized until its initialization succeeds again, which removes its
+        // start offset.
         MockPartitionAssignor assignor = new MockPartitionAssignor("range");
         assignor.prepareGroupAssignment(new GroupAssignment(Map.of()));
         GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
@@ -35658,14 +35694,24 @@ public class GroupMetadataManagerTest {
         context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), new MetadataImageBuilder()
             .addTopic(t1Uuid, t1Name, 2)
             .buildCoordinatorMetadataImage());
-        assertEquals(Map.of(0, -1L, 1, -1L), initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
-        context.groupMetadataManager.initializeShareGroupState(groupId, Map.of(t1Uuid, Set.of(0))).records().forEach(context::replay);
+        context.replay(GroupCoordinatorRecordHelpers.newShareGroupEpochRecord(groupId, 1, 0));
+        context.replay(GroupCoordinatorRecordHelpers.newShareGroupStatePartitionMetadataRecord(groupId,
+            Map.of(t1Uuid, new InitMapValue(t1Name, Set.of(1), 1)),
+            Map.of(t1Uuid, new InitMapValue(t1Name, Set.of(0), 1)),
+            Map.of(),
+            Map.of(t1Uuid, Map.of(1, -1L))));
 
-        List<CoordinatorRecord> records = new ArrayList<>();
-        context.groupMetadataManager.addInitializingTopicsRecords(groupId, records,
-            Map.of(t1Uuid, new InitMapValue(t1Name, Set.of(0, 1), 1)));
-        records.forEach(context::replay);
-        assertEquals(Map.of(t1Uuid, Map.of(1, -1L)),
+        context.groupMetadataManager.alterShareGroupOffsets(groupId, alterShareGroupOffsetsTopics(t1Name, Map.of(0, 50L, 1, 60L)))
+            .records().forEach(context::replay);
+        assertEquals(Map.of(), context.groupMetadataManager.initializedShareGroupPartitions(groupId));
+        assertEquals(Set.of(0, 1),
+            context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingTopics().get(t1Uuid).partitions());
+        assertEquals(Map.of(t1Uuid, Map.of(0, 50L, 1, 60L)),
+            context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingStartOffsets());
+
+        context.groupMetadataManager.initializeShareGroupState(groupId, Map.of(t1Uuid, Set.of(0))).records().forEach(context::replay);
+        assertEquals(Map.of(t1Uuid, Set.of(0)), context.groupMetadataManager.initializedShareGroupPartitions(groupId));
+        assertEquals(Map.of(t1Uuid, Map.of(1, 60L)),
             context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingStartOffsets());
     }
 
@@ -35840,6 +35886,22 @@ public class GroupMetadataManagerTest {
                 .toList());
     }
 
+    private static AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestTopicCollection alterShareGroupOffsetsTopics(
+        String topicName,
+        Map<Integer, Long> startOffsets
+    ) {
+        return new AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestTopicCollection(List.of(
+            new AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestTopic()
+                .setTopicName(topicName)
+                .setPartitions(startOffsets.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .map(entry -> new AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestPartition()
+                        .setPartitionIndex(entry.getKey())
+                        .setStartOffset(entry.getValue()))
+                    .toList())
+        ));
+    }
+
     private static Map<Integer, Long> mkStartOffsets(long startOffset, Integer... partitions) {
         Map<Integer, Long> startOffsets = new HashMap<>();
         for (int partition : partitions) {
@@ -35914,7 +35976,8 @@ public class GroupMetadataManagerTest {
         );
 
         List<CoordinatorRecord> records = new ArrayList<>();
-        context.groupMetadataManager.addInitializingTopicsRecords(groupId, records, Map.of(t1Uuid, new InitMapValue(t1Name, Set.of(0, 1), 1)));
+        context.groupMetadataManager.addAlteredTopicsRecords(groupId, records, Map.of(t1Uuid, new InitMapValue(t1Name, Set.of(0, 1), 1)),
+            Map.of(t1Uuid, Map.of(0, 0L, 1, 0L)));
 
         List<CoordinatorRecord> expectedRecords = List.of(
             CoordinatorRecord.record(

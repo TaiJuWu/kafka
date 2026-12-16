@@ -3490,24 +3490,43 @@ public class GroupMetadataManager {
     }
 
     /**
-     * Adds the partitions to the initializing topics for alterShareGroupOffsets, whose request gives the start
-     * offsets. If that request fails, the partitions stay initializing, and a later heartbeat retries their
-     * initialization from offset 0, so 0 is stored for the partitions which do not have a stored start offset yet.
-     * The topic is then known to the group, so its other partitions start at 0 as well. Nothing is stored for a
-     * partition which is already initialized, as the heartbeat does not initialize it again. This also applies to
-     * the partitions whose offsets were altered successfully when others failed. Visibility for tests.
+     * Adds the partitions whose offsets are being altered to the initializing topics, with the start offsets given
+     * to alterShareGroupOffsets. These start offsets replace any which are stored for the partitions, so a heartbeat
+     * which retries the initialization after the alter fails uses them. A partition which is already initialized is
+     * removed from the initialized topics until its initialization succeeds again, so that it is not assigned to a
+     * member while the share coordinator may still be replacing its state. Visibility for tests.
      */
-    void addInitializingTopicsRecords(String groupId, List<CoordinatorRecord> records, Map<Uuid, InitMapValue> topicPartitionMap) {
+    void addAlteredTopicsRecords(
+        String groupId,
+        List<CoordinatorRecord> records,
+        Map<Uuid, InitMapValue> topicPartitionMap,
+        Map<Uuid, Map<Integer, Long>> startOffsets
+    ) {
         ShareGroupStatePartitionMetadataInfo info = shareGroupStatePartitionMetadata.get(groupId);
-        Map<Uuid, Map<Integer, Long>> startOffsets = new HashMap<>();
-        topicPartitionMap.forEach((topicId, value) -> value.partitions().forEach(partitionId -> {
-            InitMapValue initialized = info == null ? null : info.initializedTopics().get(topicId);
-            if (initialized == null || !initialized.partitions().contains(partitionId)) {
-                startOffsets.computeIfAbsent(topicId, k -> new HashMap<>()).put(partitionId, 0L);
+        if (info == null) {
+            addInitializingTopicsRecords(groupId, records, topicPartitionMap, startOffsets, Map.of());
+            return;
+        }
+
+        Map<Uuid, Map<Integer, Long>> storedStartOffsets = new HashMap<>();
+        info.initializingStartOffsets().forEach((topicId, offsets) -> {
+            Map<Integer, Long> kept = new HashMap<>(offsets);
+            kept.keySet().removeAll(startOffsets.getOrDefault(topicId, Map.of()).keySet());
+            if (!kept.isEmpty()) {
+                storedStartOffsets.put(topicId, kept);
             }
-        }));
-        addInitializingTopicsRecords(groupId, records, topicPartitionMap, startOffsets,
-            info == null ? Map.of() : info.initializingStartOffsets());
+        });
+
+        Map<Uuid, InitMapValue> initializedTopics = new HashMap<>();
+        info.initializedTopics().forEach((topicId, value) -> {
+            Map<Integer, Long> altered = startOffsets.get(topicId);
+            InitMapValue remaining = altered == null ? value : value.withRemovedPartitions(altered.keySet());
+            if (!remaining.partitions().isEmpty()) {
+                initializedTopics.put(topicId, remaining);
+            }
+        });
+
+        addInitializingTopicsRecords(groupId, records, topicPartitionMap, startOffsets, storedStartOffsets, initializedTopics);
     }
 
     private void addInitializingTopicsRecords(
@@ -3516,6 +3535,20 @@ public class GroupMetadataManager {
         Map<Uuid, InitMapValue> topicPartitionMap,
         Map<Uuid, Map<Integer, Long>> startOffsets,
         Map<Uuid, Map<Integer, Long>> storedStartOffsets
+    ) {
+        addInitializingTopicsRecords(groupId, records, topicPartitionMap, startOffsets, storedStartOffsets, null);
+    }
+
+    /**
+     * @param initializedTopics The initialized topics to write in the record, or null to keep the current ones.
+     */
+    private void addInitializingTopicsRecords(
+        String groupId,
+        List<CoordinatorRecord> records,
+        Map<Uuid, InitMapValue> topicPartitionMap,
+        Map<Uuid, Map<Integer, Long>> startOffsets,
+        Map<Uuid, Map<Integer, Long>> storedStartOffsets,
+        Map<Uuid, InitMapValue> initializedTopics
     ) {
         if (topicPartitionMap == null || topicPartitionMap.isEmpty()) {
             return;
@@ -3550,10 +3583,14 @@ public class GroupMetadataManager {
             });
         }
 
-        records.add(shareGroupStatePartitionMetadataRecord(groupId, currentMap
+        ShareGroupStatePartitionMetadataInfo updated = currentMap
             .withInitializingTopics(finalInitializingMap)
             .withDeletingTopics(currentDeleting)
-            .withInitializingStartOffsets(finalStartOffsets)));
+            .withInitializingStartOffsets(finalStartOffsets);
+        if (initializedTopics != null) {
+            updated = updated.withInitializedTopics(initializedTopics);
+        }
+        records.add(shareGroupStatePartitionMetadataRecord(groupId, updated));
     }
 
     // Visibility for testing
@@ -10549,7 +10586,7 @@ public class GroupMetadataManager {
             }
         });
 
-        addInitializingTopicsRecords(groupId, records, initializingTopics);
+        addAlteredTopicsRecords(groupId, records, initializingTopics, offsetByTopicPartitions);
         return new CoordinatorResult<>(
             records,
             Map.entry(
