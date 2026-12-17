@@ -35482,38 +35482,6 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
-    public void testShareGroupHeartbeatKeepsStartOffsetsWhileMetadataImageIsEmpty() {
-        // The first initialization of a brand-new topic fails with an error, and a member joins while the metadata
-        // image is empty. The subscribed topic cannot be resolved, so its start offsets must not be removed: once
-        // the image is back, the retry keeps -1 for the first partitions, and the partition added since starts at 0.
-        MockPartitionAssignor assignor = new MockPartitionAssignor("range");
-        assignor.prepareGroupAssignment(new GroupAssignment(Map.of()));
-        GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
-            .withShareGroupAssignor(assignor)
-            .build();
-
-        Uuid t1Uuid = Uuid.randomUuid();
-        String t1Name = "t1";
-        String groupId = "share-group";
-        context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), new MetadataImageBuilder()
-            .addTopic(t1Uuid, t1Name, 2)
-            .buildCoordinatorMetadataImage());
-
-        assertEquals(Map.of(0, -1L, 1, -1L), initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
-        context.groupMetadataManager.uninitializeShareGroupState(groupId, Map.of(t1Uuid, Set.of(0, 1))).records().forEach(context::replay);
-
-        context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), CoordinatorMetadataImage.EMPTY);
-        assertTrue(shareGroupHeartbeatOfNewMember(context, groupId, t1Name).response().getValue().isEmpty());
-        assertEquals(Map.of(t1Uuid, Map.of(0, -1L, 1, -1L)),
-            context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingStartOffsets());
-
-        context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), new MetadataImageBuilder()
-            .addTopic(t1Uuid, t1Name, 3)
-            .buildCoordinatorMetadataImage());
-        assertEquals(Map.of(0, -1L, 1, -1L, 2, 0L), initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
-    }
-
-    @Test
     public void testShareGroupHeartbeatDerivesStartOffsetsOfRecordWithoutThem() {
         // A record written by a version which does not store the start offsets. Its initializing partitions get the
         // start offsets that version used: -1 for a topic seen for the first time, 0 for a topic already initialized.
@@ -35632,6 +35600,56 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
+    public void testShareGroupHeartbeatRetriesFailedAlterOffsetsAfterFailedRetryAndUnsubscription() {
+        // The partition is initialized when its offset is altered, and the alter fails. The retry of a heartbeat fails
+        // too, after the only member left. The altered start offset is kept although the group no longer subscribes to
+        // the topic, so the next retry uses it instead of resetting a partition the group has consumed.
+        int initRetryTimeoutMs = 10;
+        MockTime time = new MockTime();
+        MockPartitionAssignor assignor = new MockPartitionAssignor("range");
+        assignor.prepareGroupAssignment(new GroupAssignment(Map.of()));
+        GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
+            .withShareGroupAssignor(assignor)
+            .withTime(time)
+            .withConfig(GroupCoordinatorConfig.OFFSET_COMMIT_TIMEOUT_MS_CONFIG, initRetryTimeoutMs - 1)
+            .withConfig(GroupCoordinatorConfig.SHARE_GROUP_INITIALIZE_RETRY_INTERVAL_MS_CONFIG, initRetryTimeoutMs)
+            .build();
+
+        Uuid t1Uuid = Uuid.randomUuid();
+        String t1Name = "t1";
+        String groupId = "share-group";
+        context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), new MetadataImageBuilder()
+            .addTopic(t1Uuid, t1Name, 1)
+            .buildCoordinatorMetadataImage());
+        context.replay(GroupCoordinatorRecordHelpers.newShareGroupEpochRecord(groupId, 1, 0));
+        context.replay(GroupCoordinatorRecordHelpers.newShareGroupStatePartitionMetadataRecord(groupId,
+            Map.of(), Map.of(t1Uuid, new InitMapValue(t1Name, Set.of(0), 1)), Map.of(), Map.of()));
+
+        context.groupMetadataManager.alterShareGroupOffsets(groupId, alterShareGroupOffsetsTopics(t1Name, Map.of(0, 50L)))
+            .records().forEach(context::replay);
+
+        time.setCurrentTimeMs(time.milliseconds() + initRetryTimeoutMs + 1);
+        String memberId = Uuid.randomUuid().toString();
+        CoordinatorResult<Map.Entry<ShareGroupHeartbeatResponseData, Optional<InitializeShareGroupStateParameters>>, CoordinatorRecord> result = context.shareGroupHeartbeat(
+            new ShareGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(0)
+                .setSubscribedTopicNames(List.of(t1Name)));
+        assertEquals(Map.of(0, 50L), initializeStartOffsets(result, t1Uuid));
+        context.shareGroupHeartbeat(
+            new ShareGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(LEAVE_GROUP_MEMBER_EPOCH));
+        context.groupMetadataManager.uninitializeShareGroupState(groupId, Map.of(t1Uuid, Set.of(0))).records().forEach(context::replay);
+        assertEquals(Map.of(t1Uuid, Map.of(0, 50L)),
+            context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingStartOffsets());
+
+        assertEquals(Map.of(0, 50L), initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
+    }
+
+    @Test
     public void testShareGroupHeartbeatTreatsTopicAsNewAfterOffsetsDeletedWhileInitializing() {
         // A topic is initialized, and a partition added to it is still initializing when the offsets of the topic
         // are deleted. The group forgets the topic, so when a member subscribes again, even before the retry
@@ -35744,11 +35762,11 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
-    public void testShareGroupHeartbeatTreatsTopicAsNewAfterUnsubscriptionDuringFailedInitialization() {
-        // The only member leaves while the initialization of a brand-new topic is in flight, so the topic is still
-        // initializing and its start offsets are kept. The initialization then fails with an error. The group no
-        // longer subscribes to the topic, so its start offsets are removed, and when the group subscribes again
-        // after the topic gained partitions, all the partitions use the uninitialized (-1) start offset.
+    public void testShareGroupHeartbeatKeepsStartOffsetsAfterUnsubscriptionDuringFailedInitialization() {
+        // The only member leaves while the initialization of a brand-new topic is in flight, and the initialization
+        // then fails with an error. The start offsets are kept although the group no longer subscribes to the topic,
+        // so when the group subscribes again after the topic gained partitions, the retry uses them, and the
+        // partitions added since start at 0.
         MockPartitionAssignor assignor = new MockPartitionAssignor("range");
         assignor.prepareGroupAssignment(new GroupAssignment(Map.of()));
         GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
@@ -35780,20 +35798,21 @@ public class GroupMetadataManagerTest {
             context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingStartOffsets());
 
         context.groupMetadataManager.uninitializeShareGroupState(groupId, Map.of(t1Uuid, Set.of(0, 1, 2))).records().forEach(context::replay);
-        assertEquals(Map.of(), context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingStartOffsets());
+        assertEquals(Map.of(t1Uuid, Map.of(0, -1L, 1, -1L, 2, -1L)),
+            context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingStartOffsets());
 
         context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), new MetadataImageBuilder()
             .addTopic(t1Uuid, t1Name, 6)
             .buildCoordinatorMetadataImage());
-        assertEquals(Map.of(0, -1L, 1, -1L, 2, -1L, 3, -1L, 4, -1L, 5, -1L),
+        assertEquals(Map.of(0, -1L, 1, -1L, 2, -1L, 3, 0L, 4, 0L, 5, 0L),
             initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
     }
 
     @Test
-    public void testShareGroupHeartbeatTreatsTopicAsNewAfterFailedInitializationAndUnsubscription() {
+    public void testShareGroupHeartbeatKeepsStartOffsetsAfterFailedInitializationAndUnsubscription() {
         // The first initialization of a brand-new topic fails with an error, and the group then unsubscribes from
-        // the topic. The topic gains partitions while the group is not subscribed. The group never consumed the
-        // topic, so when it subscribes again, all the partitions use the uninitialized (-1) start offset.
+        // the topic. The topic gains partitions while the group is not subscribed. The start offsets are kept, so
+        // when the group subscribes again, the retry uses them, and the partitions added since start at 0.
         MockPartitionAssignor assignor = new MockPartitionAssignor("range");
         assignor.prepareGroupAssignment(new GroupAssignment(Map.of()));
         GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
@@ -35823,11 +35842,13 @@ public class GroupMetadataManagerTest {
                 .setGroupId(groupId)
                 .setMemberId(memberId)
                 .setMemberEpoch(LEAVE_GROUP_MEMBER_EPOCH));
+        assertEquals(Map.of(t1Uuid, Map.of(0, -1L, 1, -1L, 2, -1L)),
+            context.groupMetadataManager.shareGroupStatePartitionMetadata().get(groupId).initializingStartOffsets());
 
         context.groupMetadataManager.onMetadataUpdate(mock(CoordinatorMetadataDelta.class), new MetadataImageBuilder()
             .addTopic(t1Uuid, t1Name, 6)
             .buildCoordinatorMetadataImage());
-        assertEquals(Map.of(0, -1L, 1, -1L, 2, -1L, 3, -1L, 4, -1L, 5, -1L),
+        assertEquals(Map.of(0, -1L, 1, -1L, 2, -1L, 3, 0L, 4, 0L, 5, 0L),
             initializeStartOffsets(shareGroupHeartbeatOfNewMember(context, groupId, t1Name), t1Uuid));
     }
 
@@ -36266,8 +36287,10 @@ public class GroupMetadataManagerTest {
         );
         result = context.groupMetadataManager.uninitializeShareGroupState(groupId, Map.of(t1Id, Set.of(0, 1)));
         Set<Integer> partitions = new LinkedHashSet<>(List.of(0, 1, 2));
+        // The start offsets derived for the initializing partitions are kept for the next attempt.
         assertEquals(
-            List.of(newShareGroupStatePartitionMetadataRecord(groupId, Map.of(), Map.of(t2Id, new InitMapValue(t2Name, partitions, 1)), Map.of())),
+            List.of(newShareGroupStatePartitionMetadataRecord(groupId, Map.of(), Map.of(t2Id, new InitMapValue(t2Name, partitions, 1)), Map.of(),
+                Map.of(t1Id, Map.of(0, -1L, 1, -1L)))),
             result.records()
         );
     }

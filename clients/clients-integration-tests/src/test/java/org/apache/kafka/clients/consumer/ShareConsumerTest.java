@@ -2533,6 +2533,57 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
     }
 
     /**
+     * The alter of a consumed partition fails, and so does the retry of a heartbeat, after the only member which
+     * subscribed to the topic left. The altered start offset must be kept although the group no longer subscribes
+     * to the topic, so that the partition is not reset when the group subscribes again.
+     */
+    @ClusterTest(
+        brokers = 3,
+        serverProperties = {
+            @ClusterConfigProperty(key = "offsets.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "offsets.topic.replication.factor", value = "3"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.num.partitions", value = "1"),
+            @ClusterConfigProperty(key = "share.coordinator.state.topic.replication.factor", value = "1"),
+            @ClusterConfigProperty(key = "offsets.commit.timeout.ms", value = "2000"),
+            @ClusterConfigProperty(key = "group.share.initialize.retry.interval.ms", value = "2000")
+        }
+    )
+    @Timeout(300)
+    public void testFailedRetryOfAlterAfterMembersLeftKeepsAlteredStartOffset() throws Exception {
+        String groupId = "alter-left-group";
+        String topic = "alter-left-topic";
+        alterShareAutoOffsetReset(groupId, "earliest");
+
+        try (Admin admin = createAdminClient();
+             Producer<byte[], byte[]> producer = createProducer()) {
+            int shareCoordinator = createTopicAwayFromShareCoordinator(admin, topic);
+            produceValues(producer, topic, "old", 100);
+            assertEquals(valuesFrom("old", 0, 100), consumeWithTwoConsumers(groupId, topic, 20000));
+            waitForEmptyShareGroup(admin, groupId);
+
+            cluster.shutdownBroker(shareCoordinator);
+            assertAlterShareGroupOffsetsFails(admin, groupId, Map.of(new TopicPartition(topic, 0), 50L));
+            // A member makes a heartbeat retry the initialization, and leaves before the retry fails.
+            try (ShareConsumer<byte[], byte[]> shareConsumer = createShareConsumer(groupId)) {
+                shareConsumer.subscribe(Set.of(topic));
+                long deadline = System.currentTimeMillis() + 10000;
+                while (System.currentTimeMillis() < deadline) {
+                    shareConsumer.poll(Duration.ofMillis(500));
+                }
+            }
+            waitForEmptyShareGroup(admin, groupId);
+            // The share coordinator stays down until the persister gives up the retry.
+            Thread.sleep(50000);
+            cluster.startBroker(shareCoordinator);
+            produceValues(producer, topic, "new", 10);
+
+            Set<String> expected = valuesFrom("old", 50, 100);
+            expected.addAll(valuesFrom("new", 0, 10));
+            assertEquals(expected, consumeWithTwoConsumers(groupId, topic, 30000));
+        }
+    }
+
+    /**
      * Members subscribe while the initialization done by an alter is still being retried, so a heartbeat retries
      * the initialization too, with a newer state epoch that fences the request of the alter. Whichever request
      * initializes the share partition, it must start at the offset given to the alter.

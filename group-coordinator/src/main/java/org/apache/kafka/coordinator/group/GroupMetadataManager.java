@@ -3346,7 +3346,6 @@ public class GroupMetadataManager {
         List<CoordinatorRecord> records
     ) {
         if (subscriptionTopicNames == null || subscriptionTopicNames.isEmpty() || metadataImage.isEmpty()) {
-            maybeRemoveUnsubscribedStartOffsets(groupId, subscriptionTopicNames, records);
             return Optional.empty();
         }
 
@@ -3354,7 +3353,6 @@ public class GroupMetadataManager {
 
         // Nothing to initialize.
         if (topicPartitionChangeMap.isEmpty()) {
-            maybeRemoveUnsubscribedStartOffsets(groupId, subscriptionTopicNames, records);
             return Optional.empty();
         }
 
@@ -3364,41 +3362,11 @@ public class GroupMetadataManager {
         topicPartitionChangeMap.forEach((topicId, value) -> value.partitions().forEach(partitionId ->
             startOffsets.computeIfAbsent(topicId, k -> new HashMap<>()).put(partitionId, initialStartOffset(info, topicId, partitionId))));
 
-        // The start offsets are stored, so that a retry of the initialization sends the same ones. The same
-        // record removes the start offsets of the topics which the group no longer subscribes to.
+        // The start offsets are stored, so that a retry of the initialization sends the same ones.
         addInitializingTopicsRecords(groupId, records, topicPartitionChangeMap, startOffsets,
-            subscribedStartOffsets(info, subscriptionTopicNames));
+            info == null ? Map.of() : info.initializingStartOffsets());
 
         return Optional.of(buildInitializeShareGroupState(groupId, groupEpoch, startOffsets));
-    }
-
-    /**
-     * Returns the stored start offsets without those of the topics which the group does not subscribe to and
-     * which are neither initializing nor initialized. The initialization of such a topic failed, so the group
-     * never consumed it, and a new subscription to it must not be taken as a retry.
-     */
-    private Map<Uuid, Map<Integer, Long>> subscribedStartOffsets(
-        ShareGroupStatePartitionMetadataInfo info,
-        Set<String> subscriptionTopicNames
-    ) {
-        if (info == null) {
-            return Map.of();
-        }
-        // The topics cannot be resolved without a metadata image, so nothing is removed.
-        if (info.initializingStartOffsets().isEmpty() || metadataImage.isEmpty()) {
-            return info.initializingStartOffsets();
-        }
-        Set<Uuid> subscribedTopicIds = new HashSet<>();
-        if (subscriptionTopicNames != null) {
-            subscriptionTopicNames.forEach(topicName -> metadataImage.topicMetadata(topicName)
-                .ifPresent(topicMetadata -> subscribedTopicIds.add(topicMetadata.id())));
-        }
-        Set<Uuid> topicsToRemove = info.initializingStartOffsets().keySet().stream()
-            .filter(topicId -> !subscribedTopicIds.contains(topicId)
-                && !info.initializingTopics().containsKey(topicId)
-                && !info.initializedTopics().containsKey(topicId))
-            .collect(Collectors.toSet());
-        return topicsToRemove.isEmpty() ? info.initializingStartOffsets() : removeStartOffsetsOfTopics(info.initializingStartOffsets(), topicsToRemove);
     }
 
     /**
@@ -3413,17 +3381,6 @@ public class GroupMetadataManager {
             attachTopicName(info.deletingTopics()),
             info.initializingStartOffsets()
         );
-    }
-
-    /**
-     * Adds a record which removes the start offsets of the topics which the group no longer subscribes to, if any.
-     */
-    private void maybeRemoveUnsubscribedStartOffsets(String groupId, Set<String> subscriptionTopicNames, List<CoordinatorRecord> records) {
-        ShareGroupStatePartitionMetadataInfo info = shareGroupStatePartitionMetadata.get(groupId);
-        Map<Uuid, Map<Integer, Long>> startOffsets = subscribedStartOffsets(info, subscriptionTopicNames);
-        if (info != null && !startOffsets.equals(info.initializingStartOffsets())) {
-            records.add(shareGroupStatePartitionMetadataRecord(groupId, info.withInitializingStartOffsets(startOffsets)));
-        }
     }
 
     /**
@@ -5881,7 +5838,6 @@ public class GroupMetadataManager {
             topicHashCache,
             metadataImage
         );
-        maybeRemoveUnsubscribedStartOffsets(group.groupId(), subscribedTopicNames.keySet(), records);
 
         if (groupMetadataHash != group.metadataHash()) {
             log.info("[GroupId {}] Computed new metadata hash: {}.",
@@ -6734,19 +6690,9 @@ public class GroupMetadataManager {
             }
         }
 
-        // The start offsets are kept, so that the next attempt sends the same ones. If the group no longer
-        // subscribes to a topic, which can happen while its initialization was in flight, they are removed.
-        Group group = groups.get(groupId);
-        Set<String> subscribedTopicNames = group instanceof ShareGroup shareGroup ? shareGroup.subscribedTopicNames().keySet() : Set.of();
-        Map<Uuid, Map<Integer, Long>> startOffsets = subscribedStartOffsets(
-            info.withInitializingTopics(finalInitializingTopics),
-            subscribedTopicNames
-        );
-
+        // The start offsets are kept, so that the next attempt sends the same ones.
         return new CoordinatorResult<>(
-            List.of(shareGroupStatePartitionMetadataRecord(groupId, info
-                .withInitializingTopics(finalInitializingTopics)
-                .withInitializingStartOffsets(startOffsets))),
+            List.of(shareGroupStatePartitionMetadataRecord(groupId, info.withInitializingTopics(finalInitializingTopics))),
             null
         );
     }
