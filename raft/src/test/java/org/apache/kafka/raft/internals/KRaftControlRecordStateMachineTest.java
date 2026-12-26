@@ -623,4 +623,69 @@ final class KRaftControlRecordStateMachineTest {
         assertEquals(Optional.of(newVoterSet), partitionState.voterSetAtOffset(divergenceOffset));
         assertEquals(kraftVersion, partitionState.lastKraftVersion());
     }
+
+    @Test
+    void testSnapshotFromNewerEpochBelowLogEndIsLoaded() {
+        Metrics metrics = new Metrics();
+        KafkaRaftMetrics raftMetrics = new KafkaRaftMetrics(metrics, "raft");
+        ExternalKRaftMetrics externalMetrics = Mockito.mock(ExternalKRaftMetrics.class);
+        MockLog log = buildLog();
+        VoterSet staticVoterSet = VoterSetTest.voterSet(VoterSetTest.voterMap(IntStream.of(1, 2, 3), true));
+        BufferSupplier bufferSupplier = BufferSupplier.NO_CACHING;
+        int oldEpoch = 1;
+        int newEpoch = 2;
+
+        KRaftControlRecordStateMachine partitionState = buildPartitionListener(log, staticVoterSet, raftMetrics, externalMetrics);
+
+        // Old leader (epoch 1): a voter set, then two uncommitted voter changes that will diverge
+        VoterSet firstVoterSet = VoterSetTest.voterSet(VoterSetTest.voterMap(IntStream.of(4, 5, 6), true));
+        VoterSet divergedVoterSet = firstVoterSet.addVoter(VoterSetTest.voterNode(7, true)).get();
+        for (VoterSet voters : List.of(firstVoterSet, divergedVoterSet, divergedVoterSet)) {
+            log.appendAsLeader(
+                MemoryRecords.withVotersRecord(
+                    log.endOffset().offset(),
+                    0,
+                    oldEpoch,
+                    bufferSupplier.get(300),
+                    voters.toVotersRecord((short) 0)
+                ),
+                oldEpoch
+            );
+        }
+        partitionState.updateState();
+        assertEquals(divergedVoterSet, partitionState.lastVoterSet());
+
+        // The replica downloads a snapshot of the new epoch which ends before its log end offset, as it does when
+        // the leader has already deleted the log before the divergence
+        OffsetAndEpoch snapshotId = new OffsetAndEpoch(2, newEpoch);
+        VoterSet snapshotVoterSet = firstVoterSet.addVoter(VoterSetTest.voterNode(8, true)).get();
+        RecordsSnapshotWriter.Builder builder = new RecordsSnapshotWriter.Builder()
+            .setRawSnapshotWriter(log.createNewSnapshotUnchecked(snapshotId).get())
+            .setKraftVersion(KRaftVersion.KRAFT_VERSION_1)
+            .setVoterSet(Optional.of(snapshotVoterSet));
+        try (RecordsSnapshotWriter<?> writer = builder.build(STRING_SERDE)) {
+            writer.freeze();
+        }
+        assertEquals(true, log.truncateToLatestSnapshot());
+        partitionState.updateState();
+
+        // The new leader appends a voter change right after the snapshot
+        VoterSet newVoterSet = snapshotVoterSet.addVoter(VoterSetTest.voterNode(9, true)).get();
+        log.appendAsLeader(
+            MemoryRecords.withVotersRecord(
+                log.endOffset().offset(),
+                0,
+                newEpoch,
+                bufferSupplier.get(300),
+                newVoterSet.toVotersRecord((short) 0)
+            ),
+            newEpoch
+        );
+        partitionState.updateState();
+
+        assertEquals(
+            List.of(Optional.of(snapshotVoterSet), newVoterSet),
+            List.of(partitionState.voterSetAtOffset(snapshotId.offset() - 1), partitionState.lastVoterSet())
+        );
+    }
 }
