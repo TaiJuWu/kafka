@@ -176,9 +176,26 @@ public class SnapshotOfNewerEpochIntegrationTest {
             System.out.println("[c5] rejoined logStart=" + raftLog(rejoined).startOffset() + " endOffset=" +
                 raftLog(rejoined).endOffset().offset() + " voters=" + numVoters(rejoined) + " newLeaderVoters=" + numVoters(newLeader));
 
+            double votersAfterRejoin = numVoters(rejoined);
+            long downloadedSnapshot = raftLog(rejoined).latestSnapshotId().map(OffsetAndEpoch::offset).orElse(0L);
+
+            // The old leader writes its own snapshot, then restarts from it
+            TestUtils.waitForCondition(() -> raftLog(rejoined).latestSnapshotId().map(OffsetAndEpoch::offset).orElse(0L) > downloadedSnapshot,
+                120_000, () -> "The old leader did not write a snapshot, latest is " + raftLog(rejoined).latestSnapshotId());
+            OffsetAndEpoch ownSnapshot = raftLog(rejoined).latestSnapshotId().orElseThrow();
+            rejoined.shutdown();
+            restart(rejoined, ports.get(oldLeader));
+            TestUtils.waitForCondition(() -> raftLog(rejoined).highWatermark().offset() >= raftLog(newLeader).highWatermark().offset() - 5,
+                120_000, () -> "The old leader did not catch up after the restart");
+            double votersAfterRestart = numVoters(rejoined);
+            System.out.println("[c5] downloadedSnapshot=" + downloadedSnapshot + " ownSnapshot=" + ownSnapshot + " votersAfterRejoin=" + votersAfterRejoin +
+                " votersAfterRestart=" + votersAfterRestart + " logStart=" + raftLog(rejoined).startOffset() +
+                " endOffset=" + raftLog(rejoined).endOffset().offset() + " newLeaderVoters=" + numVoters(newLeader));
+
             // The voter removal was never committed, so all three controllers are still voters
             assertEquals(3.0, numVoters(newLeader));
-            assertEquals(3.0, numVoters(rejoined), "The old leader kept the uncommitted voter set");
+            assertEquals(List.of(3.0, 3.0), List.of(votersAfterRejoin, votersAfterRestart),
+                "The number of voters of the old leader after it rejoins and after it restarts from its own snapshot");
         }
     }
 }
