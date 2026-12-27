@@ -2196,9 +2196,7 @@ public final class KafkaRaftClient<T> implements RaftClient<T> {
                     quorum.leaderIdOrSentinel()
                 );
 
-                // This will always reload the snapshot because the internal next offset
-                // is always less than the snapshot id just downloaded.
-                partitionState.updateState();
+                partitionState.reloadLatestSnapshot();
 
                 updateFollowerHighWatermark(state, OptionalLong.of(log.highWatermark().offset()));
             } else {

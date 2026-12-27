@@ -107,7 +107,19 @@ public final class KRaftControlRecordStateMachine {
      * Must be called whenever the {@code log} has changed.
      */
     public void updateState() {
-        maybeLoadSnapshot();
+        maybeLoadSnapshot(false);
+        maybeLoadLog();
+    }
+
+    /**
+     * Must be called after the {@code log} was fully truncated to its latest snapshot.
+     *
+     * The snapshot can be of a newer epoch and end before the offsets already read, so the
+     * records read before the snapshot may not match it. The state is loaded again from the
+     * snapshot.
+     */
+    public void reloadLatestSnapshot() {
+        maybeLoadSnapshot(true);
         maybeLoadLog();
     }
 
@@ -254,8 +266,8 @@ public final class KRaftControlRecordStateMachine {
         }
     }
 
-    private void maybeLoadSnapshot() {
-        if ((nextOffset == STARTING_NEXT_OFFSET || nextOffset < log.startOffset()) && log.latestSnapshot().isPresent()) {
+    private void maybeLoadSnapshot(boolean force) {
+        if ((force || nextOffset == STARTING_NEXT_OFFSET || nextOffset < log.startOffset()) && log.latestSnapshot().isPresent()) {
             RawSnapshotReader rawSnapshot = log.latestSnapshot().get();
             // Clear the current state
             synchronized (kraftVersionHistory) {
@@ -276,7 +288,7 @@ public final class KRaftControlRecordStateMachine {
                 )
             ) {
                 logger.info(
-                    "Loading snapshot ({}) since log start offset ({}) is greater than the internal listener's next offset ({})",
+                    "Loading snapshot ({}) with log start offset ({}) and internal listener's next offset ({})",
                     reader.snapshotId(),
                     log.startOffset(),
                     nextOffset

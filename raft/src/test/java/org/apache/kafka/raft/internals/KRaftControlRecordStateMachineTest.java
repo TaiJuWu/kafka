@@ -44,6 +44,7 @@ import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 
@@ -666,8 +667,8 @@ final class KRaftControlRecordStateMachineTest {
         try (RecordsSnapshotWriter<?> writer = builder.build(STRING_SERDE)) {
             writer.freeze();
         }
-        assertEquals(true, log.truncateToLatestSnapshot());
-        partitionState.updateState();
+        assertTrue(log.truncateToLatestSnapshot());
+        partitionState.reloadLatestSnapshot();
 
         // The new leader appends a voter change right after the snapshot
         VoterSet newVoterSet = snapshotVoterSet.addVoter(VoterSetTest.voterNode(9, true)).get();
