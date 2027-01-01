@@ -14,11 +14,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.kafka.server;
-
-import kafka.server.ControllerServer;
+package kafka.server;
 
 import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.metrics.KafkaMetric;
 import org.apache.kafka.common.network.ListenerName;
@@ -39,6 +38,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.apache.kafka.test.TestUtils.retryOnExceptionWithTimeout;
@@ -59,7 +59,7 @@ public class SnapshotOfNewerEpochIntegrationTest {
     }
 
     private static double numVoters(ControllerServer controller) {
-        for (Map.Entry<org.apache.kafka.common.MetricName, KafkaMetric> e : controller.sharedServer().metrics().metrics().entrySet()) {
+        for (Map.Entry<MetricName, KafkaMetric> e : controller.sharedServer().metrics().metrics().entrySet()) {
             if (e.getKey().name().equals("number-of-voters") && e.getKey().group().equals("raft-metrics")) {
                 return ((Number) e.getValue().metricValue()).doubleValue();
             }
@@ -79,7 +79,7 @@ public class SnapshotOfNewerEpochIntegrationTest {
         try {
             var field = controller.sharedServer().getClass().getDeclaredField("snapshotsDisabledReason");
             field.setAccessible(true);
-            ((java.util.concurrent.atomic.AtomicReference<String>) field.get(controller.sharedServer())).set(null);
+            ((AtomicReference<String>) field.get(controller.sharedServer())).set(null);
         } catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
         }
@@ -143,8 +143,6 @@ public class SnapshotOfNewerEpochIntegrationTest {
                 TestUtils.waitForCondition(() -> raftLog(leader).endOffset().offset() >= before + 400, 300_000,
                     () -> "The leader appended " + (raftLog(leader).endOffset().offset() - before) + " records");
                 oldLeaderEndOffset = raftLog(leader).endOffset().offset();
-                System.out.println("[c5] oldLeader=" + oldLeader + " oldEpoch=" + oldEpoch + " voters=" + numVoters(leader) +
-                    " endOffset=" + oldLeaderEndOffset + " highWatermark=" + raftLog(leader).highWatermark().offset());
             }
             cluster.controllers().get(oldLeader).shutdown();
 
@@ -160,9 +158,6 @@ public class SnapshotOfNewerEpochIntegrationTest {
                 180_000, () -> "The new leader still has snapshot " + raftLog(newLeader).earliestSnapshotId() +
                     " and log start " + raftLog(newLeader).startOffset());
             OffsetAndEpoch latestSnapshot = raftLog(newLeader).latestSnapshotId().orElseThrow();
-            System.out.println("[c5] newLeader=" + newLeader.config().nodeId() + " voters=" + numVoters(newLeader) +
-                " earliestSnapshot=" + raftLog(newLeader).earliestSnapshotId() + " latestSnapshot=" + latestSnapshot +
-                " logStart=" + raftLog(newLeader).startOffset() + " endOffset=" + raftLog(newLeader).endOffset().offset());
             assertTrue(latestSnapshot.offset() < oldLeaderEndOffset,
                 "The latest snapshot " + latestSnapshot + " is not before the old leader's end offset " + oldLeaderEndOffset);
 
@@ -173,8 +168,6 @@ public class SnapshotOfNewerEpochIntegrationTest {
                     raftLog(rejoined).highWatermark().offset() >= raftLog(newLeader).highWatermark().offset() - 5,
                 120_000, () -> "The old leader did not catch up: log start " + raftLog(rejoined).startOffset() +
                     " high watermark " + raftLog(rejoined).highWatermark().offset());
-            System.out.println("[c5] rejoined logStart=" + raftLog(rejoined).startOffset() + " endOffset=" +
-                raftLog(rejoined).endOffset().offset() + " voters=" + numVoters(rejoined) + " newLeaderVoters=" + numVoters(newLeader));
 
             double votersAfterRejoin = numVoters(rejoined);
             long downloadedSnapshot = raftLog(rejoined).latestSnapshotId().map(OffsetAndEpoch::offset).orElse(0L);
@@ -182,15 +175,11 @@ public class SnapshotOfNewerEpochIntegrationTest {
             // The old leader writes its own snapshot, then restarts from it
             TestUtils.waitForCondition(() -> raftLog(rejoined).latestSnapshotId().map(OffsetAndEpoch::offset).orElse(0L) > downloadedSnapshot,
                 120_000, () -> "The old leader did not write a snapshot, latest is " + raftLog(rejoined).latestSnapshotId());
-            OffsetAndEpoch ownSnapshot = raftLog(rejoined).latestSnapshotId().orElseThrow();
             rejoined.shutdown();
             restart(rejoined, ports.get(oldLeader));
             TestUtils.waitForCondition(() -> raftLog(rejoined).highWatermark().offset() >= raftLog(newLeader).highWatermark().offset() - 5,
                 120_000, () -> "The old leader did not catch up after the restart");
             double votersAfterRestart = numVoters(rejoined);
-            System.out.println("[c5] downloadedSnapshot=" + downloadedSnapshot + " ownSnapshot=" + ownSnapshot + " votersAfterRejoin=" + votersAfterRejoin +
-                " votersAfterRestart=" + votersAfterRestart + " logStart=" + raftLog(rejoined).startOffset() +
-                " endOffset=" + raftLog(rejoined).endOffset().offset() + " newLeaderVoters=" + numVoters(newLeader));
 
             // The voter removal was never committed, so all three controllers are still voters
             assertEquals(3.0, numVoters(newLeader));

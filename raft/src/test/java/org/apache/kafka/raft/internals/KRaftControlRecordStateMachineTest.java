@@ -34,6 +34,8 @@ import org.apache.kafka.server.common.serialization.RecordSerde;
 import org.apache.kafka.snapshot.RecordsSnapshotWriter;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -625,8 +627,9 @@ final class KRaftControlRecordStateMachineTest {
         assertEquals(kraftVersion, partitionState.lastKraftVersion());
     }
 
-    @Test
-    void testSnapshotFromNewerEpochBelowLogEndIsLoaded() {
+    @ParameterizedTest
+    @ValueSource(longs = {2, 3})
+    void testSnapshotFromNewerEpochNotAfterLogEndIsLoaded(long snapshotOffset) {
         Metrics metrics = new Metrics();
         KafkaRaftMetrics raftMetrics = new KafkaRaftMetrics(metrics, "raft");
         ExternalKRaftMetrics externalMetrics = Mockito.mock(ExternalKRaftMetrics.class);
@@ -656,9 +659,9 @@ final class KRaftControlRecordStateMachineTest {
         partitionState.updateState();
         assertEquals(divergedVoterSet, partitionState.lastVoterSet());
 
-        // The replica downloads a snapshot of the new epoch which ends before its log end offset, as it does when
-        // the leader has already deleted the log before the divergence
-        OffsetAndEpoch snapshotId = new OffsetAndEpoch(2, newEpoch);
+        // The replica downloads a snapshot of the new epoch which does not end after its log end offset, as it does
+        // when the leader has already deleted the log before the divergence
+        OffsetAndEpoch snapshotId = new OffsetAndEpoch(snapshotOffset, newEpoch);
         VoterSet snapshotVoterSet = firstVoterSet.addVoter(VoterSetTest.voterNode(8, true)).get();
         RecordsSnapshotWriter.Builder builder = new RecordsSnapshotWriter.Builder()
             .setRawSnapshotWriter(log.createNewSnapshotUnchecked(snapshotId).get())
